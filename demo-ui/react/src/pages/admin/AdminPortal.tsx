@@ -1,6 +1,6 @@
 // The system admin's portal: every order (refund / mark delivered / cancel
 // on the order page), users (block), restaurants and riders (approve or
-// suspend), and the platform summary.
+// suspend), the platform summary and AI analytics.
 import { Button, Card, Group, Select, Table, Tabs, TextInput, Title } from "@mantine/core";
 import { useState } from "react";
 import { api, type User } from "../../api";
@@ -8,6 +8,7 @@ import { run, usePaged } from "../../hooks";
 import type { Order, Restaurant, Rider } from "../../types";
 import { dateTime, Empty, LoadMore, StatusBadge } from "../../ui";
 import Analytics from "../Analytics";
+import AiAnalytics from "./AiAnalytics";
 import OrderTable from "../OrderTable";
 
 const query = (params: Record<string, string | null>) => {
@@ -27,6 +28,7 @@ export default function AdminPortal() {
         <Tabs.Tab value="restaurants">Restaurants</Tabs.Tab>
         <Tabs.Tab value="riders">Riders</Tabs.Tab>
         <Tabs.Tab value="analytics">Analytics</Tabs.Tab>
+        <Tabs.Tab value="ai">AI</Tabs.Tab>
       </Tabs.List>
       <Tabs.Panel value="orders">
         <Orders />
@@ -42,6 +44,9 @@ export default function AdminPortal() {
       </Tabs.Panel>
       <Tabs.Panel value="analytics">
         <Analytics path="/v1/analytics/summary" />
+      </Tabs.Panel>
+      <Tabs.Panel value="ai">
+        <AiAnalytics />
       </Tabs.Panel>
     </Tabs>
   );

@@ -763,6 +763,160 @@ newer, orders are insert-only — and re-running it on a current index embeds no
 which is what makes step 4 cheap. `scripts/compare_models.sh` uses the same mechanism
 (revision 900) to score candidate models without touching the live index.
 
+## AI assistant (Part B, Week 5)
+
+ai-service runs a fixed LangGraph pipeline per chat turn; the LLM chooses and words,
+code checks. Decisions B5-D1…D43: [week5-plan.md](./week5-plan.md); reasoning and
+measurements: [technical-documentation.md](./technical-documentation.md#ai-assistant).
+Its database: [`ai_db`](#ai_db-ai-service).
+
+### Components
+
+```mermaid
+flowchart LR
+    C["customer / restaurant / admin<br/>(React demo UI)"] --> GW["api-gateway<br/>AI streams: own pool + 20/min bucket"]
+    GW -->|"POST /v1/ai/chat (SSE)<br/>GET /v1/ai/orders/{id}/explain (SSE)"| API["ai-service<br/>api/chat.py"]
+    GW -->|"/v1/ai/content (202 + poll)"| CAPI["ai-service<br/>api/content.py"]
+    GW -->|"GET /v1/analytics/ai"| AN["analytics-service"]
+
+    subgraph ai["ai-service"]
+        API --> G["assistant/graph.py<br/>understand → retrieve → pick → check → explain"]
+        G --> LLM["llm.py<br/>models by role (smart / fast),<br/>provider by config, usage + cost"]
+        G --> RT["retrieval.py (Week 4)"]
+        G --> CH["check.py<br/>IDs, live price + stock,<br/>kitchen load, budget, spice"]
+        API --> OE["order_explain.py<br/>order_facts.py (rules) +<br/>order_words.py (number guard)"]
+    end
+    LLM --> P["Anthropic / OpenAI-compatible API"]
+    RT --> Q[("Qdrant")]
+    CH -->|"quote, load"| RS["restaurant-service"]
+    OE -->|"caller's own token"| OS["order- / delivery- /<br/>payment-service"]
+    API --> ADB[("ai_db<br/>conversations, turns,<br/>interactions, drafts, outbox")]
+    CAPI --> ADB
+    CAPI -->|"Celery task"| MQ[("RabbitMQ")]
+    MQ --> W["ai-worker<br/>content generation +<br/>outbox relay"]
+    W --> ADB
+    W --> LLM
+    W -->|"ai-events"| K[("Kafka")]
+    K --> AN
+```
+
+### One chat turn
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Customer (browser)
+    participant GW as api-gateway
+    participant AI as ai-service
+    participant DB as ai_db
+    participant F as fast LLM
+    participant S as smart LLM
+    participant Q as Qdrant
+    participant RS as restaurant-service
+
+    C->>GW: POST /v1/ai/chat {message, conversation_id?, restaurant_id?, lat, lng}
+    GW->>AI: stream proxy (customer JWT, ai bucket)
+    AI->>DB: claim the conversation (busy_until), load last 6 turns + summary
+    Note over AI,DB: already answering → 409 before any byte
+    AI-->>C: event: status understanding
+    AI->>F: understand: intent, filters (budget, spice, cuisine, exclude…), English query
+    alt intent = recommend dishes / restaurants
+        AI-->>C: event: status searching
+        par
+            AI->>Q: dishes (filters inside the query) — or restaurant suggestions
+        and
+            AI->>Q: the customer's order history (profile)
+        end
+        AI-->>C: event: status choosing
+        AI->>S: pick from candidates shown as [D1]…[Dn] / [R1]…
+        AI->>AI: map codes → IDs
+        AI-->>C: event: status checking
+        AI->>RS: quote (live price, availability, stock) + kitchen load, together
+        AI->>AI: check: made-up IDs, budget, spice, busy kitchen, one restaurant per meal
+        opt problems
+            AI->>S: pick again once, told the problems
+            Note over AI: still failing → code builds the answer from checked candidates (degraded)
+        end
+        AI-->>C: event: cards {dishes, restaurants, notes}
+        AI-->>C: event: status writing
+        AI->>F: explain, from the checked cards only
+        F-->>C: event: token … (streamed)
+    else order help
+        AI->>AI: latest order → rules decide the situation (see below)
+    else greeting / out of scope
+        AI-->>C: fixed reply (no LLM)
+    end
+    AI->>DB: save turn + interaction + AiInteractionRecorded (one transaction), free the conversation
+    AI-->>C: event: done {conversation_id, interaction_id, status}
+    Note over C,AI: client disconnects → the turn is cancelled (and the LLM call), saved as interrupted<br/>LLM down → search cards only (degraded) · Qdrant down → "search is unavailable" · never a 500
+```
+
+### Order explanation
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Customer
+    participant AI as ai-service
+    participant O as order- / delivery- / payment-service
+    participant RS as restaurant-service
+    participant F as fast LLM
+
+    C->>AI: GET /v1/ai/orders/{id}/explain (via the gateway)
+    AI->>O: GET the order, delivery and payment as the caller (their token)
+    Note over AI,O: not theirs → 403 / 404, the same as GET /v1/orders/{id}
+    AI->>RS: kitchen load (only for open orders)
+    AI->>AI: order_facts: one of 14 situations by rules<br/>(kitchen late, rider late, rejected, refunded…) + true sentences with the numbers
+    AI-->>C: event: facts {situation, facts}
+    AI->>F: word the facts in 2–3 sentences (notes people typed are fenced)
+    AI->>AI: number guard: every number must be in the facts,<br/>else the code-written text is used
+    AI-->>C: event: token … then done {interaction_id, situation}
+```
+
+### Restaurant content (background)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant R as Restaurant owner
+    participant AI as ai-service
+    participant MQ as RabbitMQ
+    participant W as ai-worker
+    participant Q as Qdrant
+    participant L as LLM
+    participant RS as restaurant-service
+
+    R->>AI: POST /v1/ai/content {restaurant_id, kind, …}
+    AI->>AI: owner check (restaurant-service)
+    AI-->>R: 202 draft {status: pending}
+    AI->>MQ: generate(draft_id)
+    MQ->>W: task
+    W->>Q: facts: the restaurant's menu, reviews, dish order counts
+    W->>L: write (reviews and notes fenced); feedback: batches of 25, then combine
+    W->>W: per-kind checks in code (one retry with the problems)
+    W->>W: draft ready / failed + AiInteractionRecorded (outbox)
+    loop every 2 s while pending
+        R->>AI: GET /v1/ai/content?restaurant_id=
+    end
+    R->>AI: POST /v1/ai/content/{id}/accept
+    AI->>RS: PATCH the menu item / POST the promotion, with the owner's token
+    AI->>AI: accepted + ContentDraftDecided (outbox)
+```
+
+### AI analytics
+
+```mermaid
+flowchart LR
+    T["chat turn / explanation /<br/>content generation"] -->|"same transaction"| OB[("ai_db outbox_events")]
+    D["draft accepted / rejected"] -->|"same transaction"| OB
+    OB -->|"ai-worker relay"| K[("ai-events")]
+    ORD["order placed from a card<br/>(ai_interaction_id)"] --> OE[("order-events")]
+    K --> AN["analytics-service"]
+    OE --> AN
+    AN --> M[("Mongo: ai_interactions,<br/>ai_content_decisions, order_facts")]
+    M --> API["GET /v1/analytics/ai (admin)<br/>usage · answered · conversion ·<br/>acceptance · response time · engagement"]
+```
+
 ## Entity-relationship diagrams (one per service database)
 
 No cross-service foreign keys anywhere — a column referencing another service's entity is
@@ -1265,6 +1419,68 @@ erDiagram
 Collection names are `{kind}__{model}_r{revision}` (live: `menu_items__bge_base_en_v1_5_r1`).
 `ai_db` (Postgres) exists but has no tables yet: conversations, content drafts and the
 AI interaction log arrive with Week 5.
+
+### `ai_db` (ai-service)
+
+The assistant's own records. Customer text is stored redacted (`app/privacy.py`); events
+and traces carry no text (B5-D8, B5-D37).
+
+```mermaid
+erDiagram
+    CONVERSATIONS ||--o{ CONVERSATION_TURNS : has
+    CONVERSATIONS ||--o{ AI_INTERACTIONS : "logged as"
+    AI_INTERACTIONS ||--o| CONTENT_DRAFTS : "generated"
+    CONVERSATIONS {
+        string id PK
+        string user_id "the customer; only they can continue it"
+        text summary "older turns folded in"
+        int turn_count
+        int summarized_seq
+        timestamptz busy_until "one turn at a time (B5-D24)"
+    }
+    CONVERSATION_TURNS {
+        string id PK
+        string conversation_id FK
+        int seq
+        string role "user | assistant"
+        text content "redacted"
+        json meta "status, card IDs, last search"
+    }
+    AI_INTERACTIONS {
+        string id PK
+        string user_id
+        string kind "chat | order_explain | content"
+        string conversation_id
+        string intent
+        string status "answered | refused | degraded | interrupted | error"
+        string prompt_version
+        string provider
+        string model
+        int input_tokens
+        int output_tokens
+        numeric cost_usd
+        int latency_ms
+        int first_output_ms
+        string error_code
+        json steps "tokens and ms per graph step"
+        json rejections "what the check caught"
+    }
+    CONTENT_DRAFTS {
+        string id PK
+        string restaurant_id
+        string requested_by
+        string kind
+        json params
+        string status "pending | ready | failed | accepted | rejected"
+        json output
+        string error
+        json applied "menu_item_id / promotion_id"
+        string interaction_id
+        int attempts
+    }
+```
+
+Plus `outbox_events` (the shared shape below), relayed by ai-worker to `ai-events`.
 
 ### `outbox_events` (shared shape, present in `restaurant_db`/`order_db`/`delivery_db`/`payment_db`)
 

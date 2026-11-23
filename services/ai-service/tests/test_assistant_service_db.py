@@ -151,3 +151,48 @@ async def test_each_turn_writes_one_analytics_event_without_any_text(sessions) -
     assert p["interaction_id"] == done["interaction_id"] and p["kind"] == "chat"
     assert p["status"] == "answered" and p["shown_item_ids"] == ["m-1"]
     assert "Ali" not in str(p) and "curry" not in str(p)  # no customer words
+
+
+# --- the turn's time limit (B5-D44) ---
+
+
+async def test_a_hung_model_before_any_output_ends_the_turn_at_its_limit(
+    sessions, monkeypatch
+) -> None:
+    from tests.assistant_fakes import HANG
+
+    monkeypatch.setattr(service.settings, "assistant_turn_timeout_seconds", 0.3)
+    done, events = await _turn(sessions, deps(chat(), chat(("Understanding", HANG))), "curry")
+
+    assert done["type"] == "done" and done["status"] == "degraded"
+    assert [e["text"] for e in events if e["type"] == "token"] == [service.TIMEOUT_TEXT]
+    assert done["latency_ms"] < 2000
+    async with sessions() as s:
+        row = await s.get(Interaction, done["interaction_id"])
+        conversation = await s.get(Conversation, done["conversation_id"])
+    assert (row.status, row.error_code) == ("degraded", "turn_timeout")
+    assert conversation.busy_until is None  # the next message may come in
+
+
+async def test_a_hang_after_the_cards_keeps_them_and_what_was_written(
+    sessions, monkeypatch
+) -> None:
+    from tests.assistant_fakes import HangingStream
+
+    monkeypatch.setattr(service.settings, "assistant_turn_timeout_seconds", 0.5)
+    fast = HangingStream(messages=iter([]), answers={"Understanding": [_u()]}, asked=[])
+    done, events = await _turn(sessions, deps(chat(_pick()), fast), "mild curry")
+
+    assert done["status"] == "degraded"
+    [cards] = [e for e in events if e["type"] == "cards"]
+    assert [d["item_id"] for d in cards["dishes"]] == ["m-1"]
+    tokens = [e["text"] for e in events if e["type"] == "token"]
+    assert tokens == ["Try the", service.TIMEOUT_TAIL]
+    async with sessions() as s:
+        row = await s.get(Interaction, done["interaction_id"])
+        [_, answer] = (
+            await s.scalars(select(ConversationTurn).order_by(ConversationTurn.seq))
+        ).all()
+    assert row.error_code == "turn_timeout"
+    assert answer.content == "Try the (The rest of this answer took too long.)"
+    assert answer.meta["item_ids"] == ["m-1"]  # the cards shown are remembered

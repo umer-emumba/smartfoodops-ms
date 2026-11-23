@@ -2,8 +2,8 @@
 
 Part A (Weeks 1–3) is the core ordering and delivery backend. Part B (the GenAI layer,
 Weeks 4–5) builds on top of it: Week 4 is data preparation and retrieval (semantic search),
-in [§8](#8-part-b--week-4-data-preparation-and-retrieval); Week 5, the AI assistant, will be
-added when it's built. This document states *what* the platform must do and
+in [§8](#8-part-b--week-4-data-preparation-and-retrieval); Week 5 is the AI assistant, in
+[§9](#9-part-b--week-5-ai-assistant-and-streaming). This document states *what* the platform must do and
 traces each requirement to where it's built. For *how*, see
 [architecture.md](./architecture.md) and
 [technical-documentation.md](./technical-documentation.md). For live status, see
@@ -95,7 +95,7 @@ The first `system_admin` is created by a one-shot command run inside `user-servi
 | 2 | Order and delivery workflow | Temporal saga end to end (created → delivered), accept/reject, rider assignment and reassignment, payment simulation, cancellation with compensation |
 | 3 | Events and observability | outbox → Kafka relay, notification and analytics consumers, Celery workers, Prometheus/Grafana dashboards, Jaeger traces across services |
 | 4 | Part B: data preparation and retrieval | embedding pipeline, vector DB populated, semantic search, retrieval API ([§8](#8-part-b--week-4-data-preparation-and-retrieval)) |
-| 5 | Part B: AI assistant and streaming | to be specified with Week 5 |
+| 5 | Part B: AI assistant and streaming | assistant with checked recommendations, streamed answers, order explanations, restaurant suggestions and content, AI analytics, demo UI ([§9](#9-part-b--week-5-ai-assistant-and-streaming)) |
 
 ## 7. Traceability
 
@@ -175,3 +175,67 @@ reviews and order history searchable by meaning; Week 5's assistant answers on t
 | NFR-B1 | outbox → `restaurant-events` with per-restaurant `source_version`; conditional upserts, tombstones, outage retry (no DLQ); edit → searchable in 0.4–1.7 s; drills: Qdrant down, reindex while serving | ✅ |
 | NFR-B2 | `scripts/eval_retrieval.py`, 134 golden queries (32 dev + 102 held-out test, tagged; incl. order history, filtered and not-on-the-menu queries): recall@5 0.823 (0.769–0.874), MRR 0.904 with bge-base over the 128 scored; 0 filter violations; p50 ~27 ms; `check.sh --with-ai`; `smoke_test.py --ai` | ✅ |
 | NFR-B3 | visibility filters inside `retrieve()`; history filtered by the caller's ID, customer-only; review events carry no customer ID | ✅ |
+
+## 9. Part B — Week 5: AI assistant and streaming
+
+**Problem.** Week 4 made the catalog searchable by meaning, but a customer still has to
+turn *"something spicy for two under 1500, no beef"* into filters, compare dishes across
+restaurants and add up the bill; *"why is my order late?"* means reading a status
+history; restaurant owners write their own menu copy and read every review. Week 5 puts
+an assistant on top of search and the order data that answers in plain words, streams
+while it works, and never shows a dish, price or reason that isn't true.
+
+**Use cases**
+
+- **UC-13 Ask for food.** A customer describes what they want — taste, budget, people,
+  diet, what to avoid, in English or Roman Urdu — and gets dish cards they can add to
+  the cart, then a short explanation; follow-ups ("something cheaper") keep the context.
+  Asked on a restaurant's page, the question is about that restaurant.
+- **UC-14 Where to order from.** A customer asks for restaurants and gets suggestions
+  ranked by match, rating and how busy the kitchen is right now.
+- **UC-15 Why is my order like this?** A customer asks about an order's delay, ETA,
+  cancellation, rejection or refund and gets the reason, from the order's own records.
+- **UC-16 Restaurant content.** An owner asks for a menu description, a promotion, dish
+  picks, a message to customers or a summary of their reviews, and accepts or rejects
+  the draft; accepting a description or promotion applies it.
+- **UC-17 Measure the assistant.** A system admin sees AI usage, questions answered,
+  orders that followed an answer, recommendation acceptance, response times and
+  engagement.
+
+| ID | Requirement | Source (Part B spec) |
+|---|---|---|
+| FR-B6 | Contextual food recommendation assistant: intent and constraints from free text, retrieval with filters, recommendations from the real catalog, conversation memory, page and location context, order history | Week 5: contextual food recommendation assistant; context-aware recommendation system |
+| FR-B7 | Order explanation system: delay, ETA, cancellation, rejection, refund, kitchen load | Week 5: order explanation system |
+| FR-B8 | Restaurant suggestion engine | Week 5: restaurant suggestion engine |
+| FR-B9 | Streaming responses: progress, cards before text, text as it's written, cancel on leave | Week 5: streaming response implementation |
+| FR-B10 | Prompt engineering for the food layer: versioned prompts, structured output, untrusted text fenced | Week 5: prompt engineering |
+| FR-B11 | Restaurant content generation (descriptions, promotions, dish picks, messages, feedback summaries) as drafts, asynchronous | Week 5: end-to-end GenAI integration |
+| FR-B12 | AI analytics: usage, questions answered, conversion, recommendation acceptance, response time, engagement | Week 5: end-to-end GenAI integration |
+| FR-B13 | Demo UI for every AI feature (customer, restaurant, admin) | Guidelines §7: demonstrable end to end |
+| NFR-B4 | Responsive: first `status` < 300 ms, first card p95 < 4 s, full answer p95 < 10 s | Guidelines (streaming under latency constraints) |
+| NFR-B5 | No hallucinated recommendations or reasons: 0 made-up or unavailable dishes reach a customer; explanations contain only true numbers | Guidelines (reducing hallucinations) |
+| NFR-B6 | Degrade, never fail: no LLM or no vector DB → search-only answers or a clear message, never a 500; ordering never waits on the AI | Guidelines (failure handling) |
+| NFR-B7 | Bounded cost: `max_tokens` on every call, per-user AI rate limit, cost measured per turn | Guidelines (production-like) |
+| NFR-B8 | Private: no names, phones or addresses to the LLM; no text in events, metrics or traces; order data read with the customer's own access | Part A NFR-7 |
+| NFR-B9 | Provider-agnostic: Anthropic or any OpenAI-compatible API by config | Decision 2026-11-02 (B5-D1) |
+| NFR-B10 | Observable: spans per pipeline step and LLM call, LLM latency / errors / tokens / spend metrics, alerts, dashboard | Guidelines (observability) |
+
+**Traceability**
+
+| Req | Where it lives | Status |
+|---|---|---|
+| FR-B6 | `ai-service` `app/assistant/` (LangGraph: understand → retrieve → pick → check → explain), `POST /v1/ai/chat`; filters `max_spice`, `cuisine`, `exclude`, `min_rating` in `retrieve()`; memory = last 6 turns + summary; `restaurant_id`, `lat`/`lng`; history profile | ✅ |
+| FR-B7 | `app/assistant/order_facts.py` (14 situations by rules), `order_words.py` (number guard), `GET /v1/ai/orders/{id}/explain`; chat intent `order_help`; `smoke_test.py --explain` 54/54 | ✅ |
+| FR-B8 | `GET /v1/ai/restaurants/suggest` and chat intent `suggest_restaurants`: match × rating × live kitchen load | ✅ |
+| FR-B9 | SSE `status → cards → token… → done \| error`, heartbeats, disconnect cancels the LLM call (`interrupted`), one turn per conversation (409); gateway stream pool; `smoke_test.py --assistant` 44/44 | ✅ |
+| FR-B10 | `app/prompts/` (`name@vN`, version stored per interaction), JSON-schema structured output, short codes instead of IDs, `fence()` for reviews and user text; injection drill | ✅ |
+| FR-B11 | `POST /v1/ai/content` (202) → `ai-worker` (Celery) → draft; per-kind checks; accept applies through restaurant-service with the owner's token; `smoke_test.py --content` 52/52 | ✅ |
+| FR-B12 | ai-service outbox → `ai-events`; `OrderPlaced.ai_interaction_id`; `GET /v1/analytics/ai`; `smoke_test.py --ai-analytics` 48/48 (numbers equal ai-db / order-db counts) | ✅ |
+| FR-B13 | React demo UI: *Ask AI* drawer, card → cart → tagged order, *Why is my order late?*, reviews, *AI content* tab, admin *AI* tab; checked in headless Chrome | ✅ |
+| NFR-B4 | first `status` 18–171 ms through the gateway (3 requests, first one cold); Groq gpt-oss, unthrottled turns: first card 3.3–3.9 s, full answer 4.1–5.1 s; metrics `ai_assistant_first_output_seconds`, `ai_assistant_answer_seconds`; alert `AiAnswersSlow`. Free-tier throttling (~8k tokens/min) slows bursts of turns | ✅ on unthrottled turns |
+| NFR-B5 | the check (`check.py`: IDs via short codes, live quote, budget, spice, one kitchen), number guard, per-kind content checks; 0 made-up IDs in all smoke and drill runs. **Full assistant eval on Claude not run yet** (10-case subset only) | ✅ guards · ⏳ full eval |
+| NFR-B6 | degraded paths in the graph; drills: LLM key rejected, Qdrant down (`--ai-drills` 57/57); orders don't call ai-service | ✅ |
+| NFR-B7 | `max_tokens` per role, gateway bucket `ai` 20/min per user, `ai_llm_cost_usd_total`; ~4.8k input / 0.5k output tokens per recommendation turn (≈ $0.008 at the Claude price table — estimate) | ✅ |
+| NFR-B8 | `app/privacy.py` (redaction), coordinates only, spans/events with codes and counts only (B5-D37), order facts read with the caller's token (B5-D26) | ✅ |
+| NFR-B9 | `app/llm.py` (`LLM_PROVIDER`, roles smart / fast, error mapping by HTTP status); built and measured on Groq (OpenAI-compatible) and a local Ollama | ✅ |
+| NFR-B10 | `app/spans.py`, LLM spans with GenAI attributes, alerts `AiLlmErrors` / `AiLlmAuth` / `AiAnswersSlow`, Grafana *SmartFoodOps — AI Assistant* | ✅ |

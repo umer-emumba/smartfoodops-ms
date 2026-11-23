@@ -8,6 +8,7 @@ import type { Order, Restaurant } from "../../types";
 import { Empty, LoadMore, StatusBadge } from "../../ui";
 import Analytics from "../Analytics";
 import OrderTable from "../OrderTable";
+import AiContent from "./AiContent";
 import LiveOrders from "./LiveOrders";
 import MenuManager from "./MenuManager";
 import Promotions from "./Promotions";
@@ -51,6 +52,7 @@ export default function RestaurantPortal() {
           <Tabs.Tab value="menu">Menu</Tabs.Tab>
           <Tabs.Tab value="promotions">Promotions</Tabs.Tab>
           <Tabs.Tab value="analytics">Analytics</Tabs.Tab>
+          <Tabs.Tab value="ai">AI content</Tabs.Tab>
           <Tabs.Tab value="settings">Settings</Tabs.Tab>
         </Tabs.List>
         <Tabs.Panel value="live">
@@ -67,6 +69,9 @@ export default function RestaurantPortal() {
         </Tabs.Panel>
         <Tabs.Panel value="analytics">
           <Analytics path={`/v1/analytics/restaurants/${restaurant.id}`} />
+        </Tabs.Panel>
+        <Tabs.Panel value="ai">
+          <AiContent restaurantId={restaurant.id} />
         </Tabs.Panel>
         <Tabs.Panel value="settings">
           <RestaurantForm restaurant={restaurant} onSaved={replace} />

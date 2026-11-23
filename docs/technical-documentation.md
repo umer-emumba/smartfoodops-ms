@@ -5,8 +5,9 @@ event-driven design, failure handling, and data consistency, followed by the *wh
 the decisions in [architecture.md](./architecture.md): key tradeoffs, rejected
 alternatives, and what's implemented vs. explicitly deferred. Requirements and
 traceability are in [PRD.md](./PRD.md); build status is in [PROGRESS.md](./PROGRESS.md).
-Everything described here is built (Part A, Weeks 1–3, and Part B Week 4 — the search
-layer, in [Search (retrieval layer)](#search-retrieval-layer)); what's deliberately left out is in
+Everything described here is built (Part A, Weeks 1–3; Part B Week 4 — the search
+layer, in [Search (retrieval layer)](#search-retrieval-layer) — and Week 5 — the assistant, in
+[AI assistant](#ai-assistant)); what's deliberately left out is in
 [Production/high-traffic](#productionhigh-traffic-implemented-vs-documented-roadmap) and
 [Assumptions](#assumptions).
 
@@ -23,17 +24,19 @@ another's.
 |---|---|---|
 | `api-gateway` | Single entry point: routing, JWT fast-fail, deny-list, rate limiting, CORS, Swagger index, SSE streaming proxy | proxies everything below; `/docs` |
 | `user-service` | Accounts, roles, auth tokens, saved addresses | `auth/register`, `auth/login`, `auth/refresh`, `auth/logout`, `users/me`, `users/me/addresses`, `users` + `users/{id}` (admin search), `users/{id}/block`, `users/{id}/unblock` |
-| `restaurant-service` | Restaurant onboarding + approval, menus, categories, availability, promotions; stock + capacity reservation | `restaurants` (CRUD, `mine`, `admin`, `approve`, `suspend`, `status-history`), `.../menu`, `.../menu/categories`, `.../menu/items`, `.../promotions`; saga activities |
+| `restaurant-service` | Restaurant onboarding + approval, menus, categories, availability, promotions, reviews and ratings; stock + capacity reservation | `restaurants` (CRUD, `mine`, `admin`, `approve`, `suspend`, `status-history`), `.../menu`, `.../menu/categories`, `.../menu/items`, `.../promotions`, `.../reviews`; saga activities |
 | `order-service` | Order creation, pricing, history, state machine; the order saga and refund workflows | `POST orders` (Idempotency-Key), `GET orders`, `GET orders/{id}`, `GET orders/admin`, `GET orders/restaurant/{id}`, `orders/{id}/restaurant-response`, `orders/{id}/food-ready`, `orders/{id}/cancel`, `orders/{id}/mark-delivered`, `orders/{id}/refund` |
 | `delivery-service` | Riders, vetting, location; deliveries, rider offers, reassignment, ETA | `riders`, `riders/me`, `riders/me/status`, `riders/me/location`, `riders/me/offer`, `riders/me/deliveries/{id}/accept\|decline\|drop-out\|picked-up\|delivered`, `deliveries/by-order/{id}`, `riders/admin`, `approve`, `suspend`, `verification-history` |
 | `payment-service` | Simulated card payments: authorize, capture, void, refund | `GET payments/by-order/{id}`; saga activities |
 | `tracking-service` | Live SSE feeds for customers, restaurants and riders | `tracking/orders/{id}`, `tracking/restaurants/{id}`, `tracking/riders/me` |
 | `notification-service` | Customer/restaurant/rider notifications: in-app, simulated email and SMS | `GET notifications` (mine), `POST notifications/{id}/read`; Kafka consumer; `notification-worker` (Celery) sends |
-| `analytics-service` | The nine Part A metrics, from events | `analytics/summary`, `analytics/restaurants/{id}`, `analytics/peak-hours` |
+| `analytics-service` | The nine Part A metrics and the AI metrics, from events | `analytics/summary`, `analytics/restaurants/{id}`, `analytics/peak-hours`, `analytics/ai` |
+| `ai-service` | Part B: the search index (Week 4) and the assistant — chat, order explanations, restaurant suggestions, content drafts (Week 5) | `ai/search`, `ai/search/history`, `ai/restaurants/suggest`, `POST ai/chat` (SSE), `GET ai/orders/{id}/explain` (SSE), `ai/content` (+ `/{id}`, `/accept`, `/reject`); Kafka indexer |
 
 Background processes run from the same images: `order-worker`, `payment-worker` and
-`delivery-worker` relay their service's outbox to Kafka, and `notification-worker` sends
-notifications — each a Celery worker with its own beat schedule
+`delivery-worker` and `restaurant-worker` relay their service's outbox to Kafka,
+`notification-worker` sends notifications, and `ai-worker` generates restaurant content and
+relays ai-service's outbox — each a Celery worker with its own beat schedule
 ([Event-driven design](#event-driven-design-temporal-kafka-and-celery)).
 
 The live, authoritative endpoint list is each service's OpenAPI page, indexed at
@@ -1004,6 +1007,213 @@ row lock — which the saga's reservation already takes.
 **Public search.** It returns only what public menus show, and the gateway's per-IP
 limit (120/min) bounds the embedding CPU an anonymous caller can spend. History search
 is customer-only and filtered by the caller's ID inside `retrieve()`.
+
+## AI assistant
+
+Week 5 (Part B): a food assistant that recommends from the real menu, explains orders,
+suggests restaurants, drafts restaurant content and reports its own usage. Decisions
+B5-D1…D43 and the step-by-step build log: [week5-plan.md](./week5-plan.md); diagrams:
+[diagrams.md](./diagrams.md#ai-assistant-part-b-week-5). Everything runs in `ai-service`
+(and `ai-worker`, the same image), on top of the Week 4 search layer.
+
+### A fixed pipeline, not an agent
+
+Each chat turn is one pass through a LangGraph graph (`app/assistant/graph.py`):
+
+| Step | Who | What |
+|---|---|---|
+| understand | fast model, structured output | intent (recommend dishes, suggest restaurants, my past orders, order help, greeting, out of scope), filters (budget total or per dish, people, spice, cuisines, dietary, words to exclude, min rating), and a clean English search query — one call does all three (Roman Urdu → English, "not spicy" → `max_spice`, "$" → PKR) |
+| route | code | greeting / out of scope → fixed reply, no model; order help → the order explainer; else retrieve |
+| retrieve | code | Week 4's `retrieve()` with the filters inside the Qdrant query, plus the customer's order-history profile (and, for "my usual", their past orders' dishes), in parallel |
+| pick | smart model, structured output | chooses dishes (or restaurants) from the candidates, shown as short codes `[D1]…[Dn]`; may return nothing ("not on the menu") |
+| check | code | codes → real IDs; every ID exists; live price, availability and stock from restaurant-service's quote; kitchen load; budget total; spice; one restaurant per meal |
+| explain | fast model, streamed | 2–3 sentences written only from the checked cards |
+
+A free-running tool-calling agent was the alternative (B5-D2). It would decide its own
+steps, so cost and latency per turn would vary and each step couldn't be tested alone; a
+food assistant has a known shape. With a fixed graph, every node has unit tests with a
+fake model, every node is a span in Jaeger, and tokens are logged per step.
+
+### Reducing hallucinations
+
+The rule throughout: **the model chooses and words; code decides what is true.**
+
+| Risk | Guard |
+|---|---|
+| A dish that doesn't exist, or a miscopied ID | The model never sees or writes IDs: it answers with per-turn codes, mapped back in code; anything else is "made up" and fails the check (B5-D23). 0 made-up IDs have reached a customer in the smoke and drill runs; made-up picks are counted (`ai_assistant_made_up_ids_total`) and each check rejection is logged with the turn (`ai_interactions.rejections`) |
+| Wrong price, sold-out dish, closed kitchen | Prices, stock and load come from restaurant-service at answer time, not from the index or the model (B5-D5) |
+| Wrong sum ("Rs 1,900" for a Rs 1,700 meal) | Budgets and totals are computed in code; the explain step gets the totals as facts |
+| A check that keeps failing | One retry with the problems listed; then code builds the answer from checked candidates (`degraded`), which passes the same check (B5-D18) |
+| Invented reasons for a delay or refund | Order explanations: 14 situations decided by rules from the order's own records; the model only words the facts; a **number guard** replaces any answer containing a number not in the facts with the code-written text (B5-D27, D28) |
+| Content that misstates the restaurant | Per-kind checks: descriptions can't claim untagged diets or the wrong spice, promotions follow restaurant-service's rules with dates computed in code, no number that isn't in the facts (B5-D32) |
+| Instructions hidden in reviews | Reviews and customer text are fenced as data (`fence()`), the system prompt says instructions inside fences are ignored; drill 9 checks it |
+
+### Prompt design
+
+- **Versioned prompt files** (`app/prompts/<name>`, e.g. `pick@v2`): every interaction
+  records the prompt version it ran, so a change can be compared in the eval and in
+  analytics. Shared rules (`assistant_rules`, `content_rules`) are prepended to each step's
+  prompt.
+- **Structured output through the provider's JSON-schema mode**, not a forced tool call
+  (B5-D11). Model-facing schemas are flat and unconstrained; code clamps the values
+  (B5-D17) — small models returned null for nested optional objects, and providers
+  enforce schema limits unevenly. Lists may come back null and are read as empty (B5-D21).
+- **Short, factual context**: candidates are one line each (name, restaurant, price,
+  spice, tags, rating, "busy"); the pick prompt was cut from ~2,970 to ~2,235 input tokens
+  by codes instead of IDs.
+- **Reasoning effort per role** (B5-D19): on gpt-oss `low`, on a local qwen3 `none`
+  (13 s → 2.8 s per call for the same answer).
+
+### Context: structured and unstructured data
+
+| Source | Kind | How it enters |
+|---|---|---|
+| Menus, prices, stock, kitchen load | structured, live | restaurant-service quote / load at check time |
+| Dish and restaurant descriptions, cuisines | unstructured | Week 4 hybrid search |
+| Reviews | unstructured, user-written | search hits (restaurant suggestions); whole reviews for feedback summaries — always fenced |
+| Order history | structured | the customer's profile from their delivered orders (what they order, their price range) |
+| Page and place | structured | `restaurant_id` of the menu on screen, the saved address's coordinates (never the address text) |
+| The conversation | text | the last 6 turns + a summary of older ones, folded by the fast model after the stream closes once 12 turns are unsummarized (`summarize@v1`) |
+
+### Streaming
+
+`POST /v1/ai/chat` and `GET /v1/ai/orders/{id}/explain` are Server-Sent Events:
+`status → cards → token… → done | error` (explanations: `status → facts → token… → done`).
+
+- **Status at once, cards first.** The first `status` event arrives in 18–171 ms through
+  the gateway (3 requests; target < 300 ms). The cards are sent as soon as the check
+  passes, before any word is written: on Groq, the first card arrives in 3.3–3.9 s and the full answer in 4.1–5.1 s on
+  unthrottled turns (target: first card p95 < 4 s, full answer p95 < 10 s).
+- **SSE, not WebSockets**: one-way, plain HTTP, the gateway already proxied SSE for live
+  tracking (B5-D13: the AI streams get their own connection pool, a 45 s read timeout and
+  their own rate-limit bucket, 20/min per user). Browsers read it with `fetch` because
+  EventSource can't POST or send the token header (B5-D42).
+- **Heartbeats** (`: heartbeat` every 15 s) keep slow answers alive through proxies.
+- **Leaving cancels the work** (B5-D25): a closed connection cancels the graph task and
+  with it the LLM call; the turn is saved as `interrupted` with what was shown.
+- **One turn at a time per conversation** (B5-D24): a second message while answering is
+  a 409, decided by one conditional `UPDATE` on `busy_until`, safe across replicas.
+
+### Order explanations
+
+"Why is my order late?" is read as the customer (their own token) from order-, delivery-
+and payment-service, so access is exactly `GET /v1/orders/{id}`'s (B5-D26). Rules pick one
+of 14 situations — kitchen late (food not ready past its time), rider late, finding a
+rider, on the way, delivered late, rejected, payment declined, cancelled, refunded… — and
+write true sentences with the numbers (times in Pakistan time). The fast model words them;
+the number guard checks them. The same explainer answers "where is my order?" in the chat.
+Verified on real orders made through the API (`smoke_test.py --explain`, 54/54): refunded,
+rejected by the restaurant, payment declined, cancelled, kitchen late.
+
+### Restaurant suggestions and content
+
+- **Suggestions** (`GET /v1/ai/restaurants/suggest`, and the chat's "suggest restaurants"
+  intent): score = search match × Bayesian-average rating × (1 − 0.5 × kitchen
+  utilization); full or closed kitchens are left out (B5-D16).
+- **Content** for owners: menu descriptions, promotions, dish picks, messages to
+  customers, feedback summaries. Generated by `ai-worker` (Celery on RabbitMQ):
+  `POST /v1/ai/content` returns 202 with a pending draft and the UI polls (B5-D29) —
+  feedback over many reviews with a throttled LLM can exceed the gateway's 15 s request
+  timeout. Facts come from the search index (B5-D30). Accepting a description or a
+  promotion applies it through restaurant-service **with the owner's own token**, so
+  ai-service never writes the catalog (B5-D31).
+
+### Models, provider and cost
+
+`app/llm.py` is the only module that names a provider (B5-D1): `LLM_PROVIDER=anthropic |
+openai` (any OpenAI-compatible API — OpenAI, Groq, vLLM, Ollama), with a *smart* role (pick)
+and a *fast* role (understand, explain, summaries, order wording). Provider errors are
+mapped by HTTP status to rate-limited / unavailable / auth / bad output; transient errors
+fall back from smart to fast, a bad key doesn't (B5-D11). Every call has `max_tokens`.
+
+Measured per answered recommendation turn (Groq, gpt-oss-120b / 20b, 15–22 turns logged in
+`ai_interactions.steps`):
+
+| Step | Model role | Input tokens | Output tokens |
+|---|---|---|---|
+| understand | fast | ~1,600 | ~135 |
+| pick | smart | ~2,340 | ~315 |
+| explain | fast | ~810 | ~85 |
+
+Cost on Groq's free tier: $0. At the Claude prices in `app/llm.py` (Sonnet for pick,
+Haiku for the rest) the same token counts come to about **$0.008 per turn** — an
+estimate, since Claude's tokenizer counts differently; the spend metric
+(`ai_llm_cost_usd_total`) measures it once a priced model is configured. Order
+explanations use ~770 / 60 tokens (fast model only); content drafts ~1,500 / 400.
+
+### Failure handling
+
+| Failure | What the customer gets |
+|---|---|
+| LLM down, throttled after retries (the SDK retries 429 / 5xx / connection errors twice with backoff, 20 s per attempt; a failed smart call runs once on the fast model), or key rejected | Dish cards from search, checked in code, with a short code-written line (`degraded`); content drafts retried (≤ 3 attempts) or, for a bad key, failed with the reason; `AiLlmErrors` / `AiLlmAuth` alerts |
+| Qdrant down | "Search is unavailable right now" (`degraded`), order questions still answered; search API 503 |
+| restaurant-service down | No live quote: dishes are checked against the index's copy (a second old at most), kitchen load unknown (ranked as idle); ordering itself re-prices and checks stock |
+| order-service down | Explanations 503 before the stream starts |
+| A turn running past 45 s (provider accepts but doesn't answer) | The running step is cancelled; cards and words already shown stay, ending "(The rest of this answer took too long.)" — or "Sorry, that took too long" if nothing was shown yet; saved `degraded` / `turn_timeout`; the conversation is free again (B5-D44) |
+| Client gone | Turn cancelled and saved as `interrupted` |
+| Anything unexpected mid-stream | A last `error` event with a generic message; the turn saved as `error`; never a stack trace |
+
+Ordering never waits on ai-service: placing an order calls only order- and
+restaurant-service; `ai_interaction_id` on an order is an optional tag. Scripted drills:
+[AI failure drills](#ai-failure-drills-verified-2026-11-19).
+
+### AI analytics
+
+Every chat turn, explanation and content generation writes an `ai_interactions` row and
+an `AiInteractionRecorded` event in the same transaction (ai-service's outbox, relayed by
+ai-worker to the `ai-events` topic); owner decisions emit `ContentDraftDecided` (B5-D33,
+D34). An order placed from a dish card carries `ai_interaction_id` in `OrderPlaced`, which
+is how acceptance is measured — from what customers actually ordered, not from clicks.
+analytics-service computes `GET /v1/analytics/ai` (system admins): usage, questions asked
+and answered, conversion (users shown dishes who ordered within 24 h), recommendation
+acceptance, response time (mean / p95 of first output and full answer) and engagement
+(B5-D35, D36). `smoke_test.py --ai-analytics` checks every number against ai-db and
+order-db counts.
+
+### Privacy
+
+No names, phone numbers or addresses are sent to the LLM; locations go as coordinates
+(B5-D8). Stored customer text is redacted (`app/privacy.py`); events, metrics and traces
+carry IDs, codes and counts, never text (B5-D37). The model never sees a token or
+another customer's data: order facts are read as the caller.
+
+### Verification
+
+| What | Result |
+|---|---|
+| Unit + DB tests | ai-service 206 (51 with the DB), analytics-service 38, order-service 143 |
+| `smoke_test.py --assistant` | 44/44: event order, every card a real, available item at its current price, follow-ups, 409 while answering, 401/404/422 |
+| `--explain` / `--content` / `--ai-analytics` | 54/54 / 52/52 / 48/48 |
+| `--ai-drills` | 57/57: disconnect, injection in a review, Qdrant down, bad key, traces |
+| Browser (React demo UI, headless Chrome) | chat drawer streams status → cards → words; *Add* fills the cart and tags the order with `ai_interaction_id`; Stop → interrupted; explanation with facts; content draft pending → ready → rejected; AI analytics tab |
+| Assistant eval (`services/ai-service/evals/run.py`, 42 golden questions) | Only a 10-case subset has run (negation + budget, qwen3:8b local): intent 1.0, filters 1.0, cards 0.9, 0 violations. **The full eval on a strong model (Claude) hasn't been run yet** — no key during the build |
+
+### Week 5 tradeoffs
+
+**LangGraph, not hand-written async code.** The graph is small enough to write by hand;
+LangGraph gives typed state, per-node streaming of custom events, and node names the
+usage callback and spans pick up for free. Cost: a dependency pinned with LangChain
+(`uuid-utils` moved to 0.19 across the workspace).
+
+**Two model calls before the first card.** Understand + pick before any card costs
+~3 s. Merging them would save a round trip but make the pick prompt carry the parsing
+rules too, and lose the cheap model for parsing. Cards-first streaming hides most of it.
+
+**A check against live data on every answer.** One quote call to restaurant-service per
+turn instead of trusting the index: the index can be a second stale, a price on a card
+can't.
+
+**Background content, polled.** A Celery task and polling instead of a stream: content
+isn't read word by word, and retries and closed browsers come for free. If polling ever
+matters, push "content ready" on the owner's existing live feed.
+
+**OpenTelemetry, not an LLM tracing SaaS** (B5-D38). One trace from the gateway through
+the graph to restaurant-service, in the stack that already exists, and no customer text
+leaves it. A self-hosted Phoenix or Langfuse could read the same GenAI spans later.
+
+**Eval subset only.** The golden set and the scorer exist; the full run on the intended
+model is still pending. The checks in code bound what a weaker answer can do (no made-up
+or unavailable dish reaches the screen), but choice quality on Claude is unmeasured.
 
 ## Auth: 15-minute access tokens, rotating refresh tokens, Redis deny-list
 

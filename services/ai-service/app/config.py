@@ -1,7 +1,7 @@
 import re
 from typing import Literal
 
-from pydantic import SecretStr
+from pydantic import SecretStr, model_validator
 from sfo_common import BaseServiceSettings
 from sfo_common.config import KafkaConsumerSettings, OutboxRelaySettings
 
@@ -100,8 +100,10 @@ class Settings(BaseServiceSettings, KafkaConsumerSettings, OutboxRelaySettings):
     llm_max_tokens_smart: int = 4096
     llm_max_tokens_fast: int = 2048
     # Per attempt; the provider SDK retries 429/5xx/connection errors itself
-    # with backoff, so a call can take up to timeout x (retries + 1).
-    llm_timeout_seconds: float = 30.0
+    # with backoff, so a call can take up to timeout x (retries + 1). Short
+    # enough that one hung call leaves room in the turn's time limit for the
+    # smart → fast fallback (B5-D44); the slowest measured call was 1.4 s.
+    llm_timeout_seconds: float = 20.0
     llm_max_retries: int = 2
     # A smart-model call that fails for a transient reason (rate limit,
     # outage, timeout) is retried once on the fast model.
@@ -126,9 +128,22 @@ class Settings(BaseServiceSettings, KafkaConsumerSettings, OutboxRelaySettings):
     # message); the mark expires after this long if the process dies. Longer
     # than a slow turn (~65 s on a local 8B model).
     assistant_turn_lock_seconds: int = 120
+    # A whole chat turn's time limit (B5-D44): past it, the turn ends with
+    # what was already shown, `degraded` (turn_timeout). Must stay below the
+    # lock, or a second message could start while the first still runs.
+    # Raise both together for a slow local model.
+    assistant_turn_timeout_seconds: float = 45.0
     # SSE comment sent while a turn has nothing new to say: the gateway closes
     # an AI stream after 45 s of silence (B5-D13), i.e. 3 missed heartbeats.
     assistant_heartbeat_seconds: float = 15.0
+
+    @model_validator(mode="after")
+    def _turn_ends_before_its_lock(self) -> "Settings":
+        if self.assistant_turn_timeout_seconds >= self.assistant_turn_lock_seconds:
+            raise ValueError(
+                "ASSISTANT_TURN_TIMEOUT_SECONDS must be below ASSISTANT_TURN_LOCK_SECONDS"
+            )
+        return self
 
     @property
     def index_suffix(self) -> str:

@@ -21,7 +21,7 @@ import asyncio
 import contextlib
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
@@ -185,6 +185,37 @@ async def start_turn(req: ChatRequest, sessions: async_sessionmaker[AsyncSession
 
 
 ERROR_TEXT = "Something went wrong on our side. Please try again."
+# Past the turn's time limit (B5-D44): after cards or words, or before any.
+TIMEOUT_TAIL = " (The rest of this answer took too long.)"
+TIMEOUT_TEXT = "Sorry, that took too long. Please try again."
+
+
+async def _graph_events(
+    turn: Turn, deps: Deps, timed_out: list[bool]
+) -> AsyncIterator[tuple[str, Any]]:
+    """The graph's (mode, chunk) pairs until the turn's time limit; then the
+    running step (and its LLM call) is cancelled and `timed_out[0]` is set.
+    The limit is applied to each wait for the graph, not around a `yield`,
+    so it can never cancel the code consuming this generator."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + settings.assistant_turn_timeout_seconds
+    source = cast(
+        AsyncGenerator[Any, None],
+        graph.astream(turn.state, context=deps, stream_mode=["custom", "values"]),
+    )
+    try:
+        while True:
+            try:
+                item = await asyncio.wait_for(anext(source), max(deadline - loop.time(), 0))
+            except StopAsyncIteration:
+                return
+            except TimeoutError:
+                timed_out[0] = True
+                return
+            yield cast(tuple[str, Any], item)
+    finally:
+        with contextlib.suppress(Exception):
+            await source.aclose()
 
 
 async def stream_turn(
@@ -222,11 +253,11 @@ async def stream_turn(
             metrics.ASSISTANT_ANSWER.labels("chat").observe(elapsed_ms() / 1000)
         return interaction_id
 
+    timed_out = [False]
+    shown = False  # cards or words already on the customer's screen
     with usage_scope() as usage:
         try:
-            async for mode, chunk in graph.astream(
-                turn.state, context=deps, stream_mode=["custom", "values"]
-            ):
+            async for mode, chunk in _graph_events(turn, deps, timed_out):
                 data = cast(dict[str, Any], chunk)
                 if mode == "values":
                     final = data
@@ -236,12 +267,24 @@ async def stream_turn(
                     metrics.ASSISTANT_FIRST_OUTPUT.observe(first_output_ms / 1000)
                 if data.get("type") == "token":
                     text.append(data["text"])
+                if data.get("type") == "token" or data.get("dishes") or data.get("restaurants"):
+                    shown = True
                 yield data
 
-            status = final.get("status") or "answered"
-            if final.get("degraded_reason") and status == "answered":
+            if timed_out[0]:
+                logger.warning("assistant turn hit its time limit after %d ms", elapsed_ms())
+                tail = TIMEOUT_TAIL if shown else TIMEOUT_TEXT
+                text.append(tail)
+                yield {"type": "token", "text": tail}
                 status = "degraded"
-            interaction_id = await save(status)
+                interaction_id = await save(
+                    status, text="".join(text).strip(), degraded_reason="turn_timeout"
+                )
+            else:
+                status = final.get("status") or "answered"
+                if final.get("degraded_reason") and status == "answered":
+                    status = "degraded"
+                interaction_id = await save(status)
         except (asyncio.CancelledError, GeneratorExit):
             # The client went away: the LLM call was cancelled with the graph.
             # Keep what they saw. Shielded: the save must outlive the cancel.

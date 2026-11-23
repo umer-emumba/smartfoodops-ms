@@ -1,5 +1,7 @@
 // A restaurant's menu, a cart, and checkout: drop-off address (saved or
-// typed coordinates), payment method, promo code.
+// typed coordinates), payment method, promo code. The assistant's cards link
+// here with `?add=<item>:<qty>,…&ai=<interaction>`: the items go into the
+// cart and the order is tagged with that answer (AI analytics).
 import {
   ActionIcon,
   Badge,
@@ -15,8 +17,8 @@ import {
   TextInput,
   Title,
 } from "@mantine/core";
-import { useState } from "react";
-import { useNavigate, useParams } from "react-router-dom";
+import { useEffect, useState } from "react";
+import { useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { api, find, get } from "../../api";
 import { run, useLoad } from "../../hooks";
 import type { Address, MenuCategory, MenuItem, Order, Promotion, Restaurant } from "../../types";
@@ -47,6 +49,26 @@ export default function RestaurantMenu() {
   const [promo, setPromo] = useState("");
   const [instructions, setInstructions] = useState("");
   const [placing, setPlacing] = useState(false);
+  const [aiInteraction, setAiInteraction] = useState<string | null>(null);
+  const [params, setParams] = useSearchParams();
+
+  // Cards from the assistant: add them once the menu is loaded, then drop
+  // the query so a reload doesn't add them again.
+  useEffect(() => {
+    const add = params.get("add");
+    if (!data || !add) return;
+    const available = new Set(data.menu.filter((item) => item.is_available).map((item) => item.id));
+    setCart((prev) => {
+      const next = { ...prev };
+      for (const part of add.split(",")) {
+        const [itemId, qty] = part.split(":");
+        if (available.has(itemId)) next[itemId] = (next[itemId] ?? 0) + Math.max(1, Number(qty) || 1);
+      }
+      return next;
+    });
+    if (params.get("ai")) setAiInteraction(params.get("ai"));
+    setParams({}, { replace: true });
+  }, [data, params, setParams]);
 
   if (!data) return <Empty>Loading…</Empty>;
   const { restaurant, menu, categories, promotions, addresses } = data;
@@ -81,6 +103,7 @@ export default function RestaurantMenu() {
           promo_code: promo || null,
           items: lines.map((item) => ({ menu_item_id: item.id, quantity: cart[item.id] })),
           payment_method: payment,
+          ...(aiInteraction ? { ai_interaction_id: aiInteraction } : {}),
         },
         { "Idempotency-Key": crypto.randomUUID() },
       ),
@@ -147,6 +170,11 @@ export default function RestaurantMenu() {
             Cart
           </Title>
           {lines.length === 0 && <Text c="dimmed">Empty</Text>}
+          {aiInteraction && lines.length > 0 && (
+            <Badge color="grape" variant="light" mb={4}>
+              from an AI answer
+            </Badge>
+          )}
           {lines.map((item) => (
             <Group key={item.id} justify="space-between" mb={4}>
               <Text size="sm">{item.name}</Text>

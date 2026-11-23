@@ -316,3 +316,9 @@ async def test_failed_calls_are_counted_by_type() -> None:
     with pytest.raises(LLMRateLimited), map_errors():
         await llm.model("smart").ainvoke("q")
     assert _value(metrics.LLM_CALLS, "anthropic", "smart", "smart", "rate_limited") == before + 1
+
+
+def test_a_turn_must_end_before_its_lock_expires() -> None:
+    """B5-D44: otherwise a second message could start while the first runs."""
+    with pytest.raises(ValueError, match="ASSISTANT_TURN_TIMEOUT_SECONDS"):
+        _settings(assistant_turn_timeout_seconds=120, assistant_turn_lock_seconds=120)

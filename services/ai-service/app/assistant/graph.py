@@ -1,15 +1,23 @@
 """The assistant's turn as a fixed LangGraph pipeline (docs/week5-plan.md
 B5-D2, B5-D3):
 
-    understand ─┬─ retrieve ─ pick ─ check ─┬─ explain
-                │               ▲           │
-                │               └─ retry ───┘ (once)
-                └─ reply  (greeting, out of scope, order help)
+    understand ─┬─ retrieve ─┬─ pick ─ check ─┬─ explain
+                │            │    ▲           │
+                │            │    └─ retry ───┘ (once)
+                │            ├─ nothing      (no matches: says which filters)
+                │            └─ search_down  (Qdrant unreachable: degraded)
+                ├─ order_help  (customer's latest order, step 4's explainer)
+                └─ reply       (greeting, out of scope; order help with no
+                                token, e.g. the CLI: fixed words, no model)
 
 - understand (fast model, one call, B5-D4): intent, an English search
   query, constraints as filters; a dollar budget converted to PKR.
+- order_help (no search): the latest order's facts and situation from
+  code, read with the customer's token; the fast model only words them,
+  and a number guard checks the words.
 - retrieve (no model): dishes, restaurant suggestions or past orders, plus
   the customer's taste profile, in parallel.
+- nothing / search_down (no model): fixed words.
 - pick (smart model): IDs only, from the candidates shown.
 - check (code, app/assistant/check.py): IDs, live prices, availability,
   kitchen load, one restaurant per meal, the budget. A failed check sends

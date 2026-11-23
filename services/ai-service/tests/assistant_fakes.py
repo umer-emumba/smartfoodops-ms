@@ -2,6 +2,7 @@
 by schema, streamed text), a retriever over a fixed menu, and live
 restaurant-service reads — no key, no Qdrant, no network."""
 
+import asyncio
 from collections.abc import Sequence
 from decimal import Decimal
 from typing import Any
@@ -16,11 +17,14 @@ from langchain_core.messages import AIMessage
 from langchain_core.runnables import RunnableLambda
 from pydantic import SecretStr
 
+HANG = object()  # a scripted answer that never comes (a provider that hangs)
+
 
 class ScriptedChat(GenericFakeChatModel):
     """Structured calls answer from `answers[schema name]` in order (an
-    exception in the list is raised instead); plain calls stream
-    `messages`. Every structured call's input is kept in `asked`."""
+    exception in the list is raised instead, `HANG` never answers); plain
+    calls stream `messages`. Every structured call's input is kept in
+    `asked`."""
 
     answers: dict[str, list[Any]] = {}
     asked: list[tuple[str, Any]] = []
@@ -32,6 +36,8 @@ class ScriptedChat(GenericFakeChatModel):
             if not queue:
                 raise AssertionError(f"No scripted answer for {schema.__name__}")
             answer = queue.pop(0)
+            if answer is HANG:
+                await asyncio.sleep(3600)
             if isinstance(answer, BaseException):
                 raise answer
             return answer
@@ -50,6 +56,17 @@ class BrokenStream(ScriptedChat):
 
         yield ChatGenerationChunk(message=AIMessageChunk(content="Try the"))
         raise self.error
+
+
+class HangingStream(ScriptedChat):
+    """Streams one chunk of text, then never another."""
+
+    async def _astream(self, *args: Any, **kwargs: Any) -> Any:
+        from langchain_core.messages import AIMessageChunk
+        from langchain_core.outputs import ChatGenerationChunk
+
+        yield ChatGenerationChunk(message=AIMessageChunk(content="Try the"))
+        await asyncio.sleep(3600)
 
 
 class StreamsUsage(ScriptedChat):

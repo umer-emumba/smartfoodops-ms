@@ -2,8 +2,9 @@
 
 A microservices-based food ordering and delivery platform. Part A of the SmartFoodOps
 assignment is the core platform and distributed systems (Weeks 1–3). Part B adds a GenAI
-layer on top: Week 4, built, is semantic search over menus, restaurants, reviews and order
-history; Week 5 is the AI assistant.
+layer on top: Week 4 is semantic search over menus, restaurants, reviews and order
+history; Week 5 is the AI assistant — streamed food recommendations, order explanations,
+restaurant suggestions and content, and AI analytics. Both are built.
 
 | To find | Read |
 |---|---|
@@ -13,6 +14,7 @@ history; Week 5 is the AI assistant.
 | Requirements and where each is built | [docs/PRD.md](docs/PRD.md) |
 | Build status and open gaps — **read first** when picking the project back up | [docs/PROGRESS.md](docs/PROGRESS.md) |
 | Week 4 (search) plan and design decisions B4-D1…D21 | [docs/week4-plan.md](docs/week4-plan.md) |
+| Week 5 (AI assistant) plan and design decisions B5-D1…D43 | [docs/week5-plan.md](docs/week5-plan.md) |
 
 ## Architecture at a glance
 
@@ -62,6 +64,35 @@ Events, notifications and analytics:
 
   Every process: traces → Jaeger, metrics → Prometheus, logs → Loki; all three in Grafana.
 ```
+
+The AI layer (Part B). One chat turn, streamed back as it runs:
+
+```
+  customer ── POST /v1/ai/chat ──► api-gateway ──► ai-service  (SSE: status → cards → token… → done)
+                                   (AI rate limit,  │
+                                    stream pool)    │  LangGraph, fixed steps:
+                                                    │
+     understand ──► retrieve ──────────► pick ──────► check ─────────► explain
+     (fast LLM:     (Qdrant: dishes or     (smart LLM    (code: IDs exist,  (fast LLM: words from
+      intent,        restaurants + the      picks short   live price, stock  the checked cards only)
+      filters,       customer's order       codes from    and kitchen load
+      rewrite)       history, in parallel)  candidates)   via restaurant-
+         │                                                service, budget,
+         │                                                spice, one kitchen)
+         └─► order_help: the customer's latest order, read with their own token
+             from order- / delivery- / payment-service; rules in code pick the
+             reason, the LLM only words it   (also GET /v1/ai/orders/{id}/explain)
+
+  ai-db (Postgres): conversations, turns, interactions, content drafts, outbox
+     outbox ──► ai-worker relay ──► Kafka `ai-events` ──► analytics-service ──► GET /v1/analytics/ai
+  Restaurant content: POST /v1/ai/content (202) ──► RabbitMQ ──► ai-worker (Celery) ──► draft
+     ──► the owner accepts ──► applied through restaurant-service with the owner's token
+```
+
+LLM provider by config (Anthropic or any OpenAI-compatible API); no LLM or no Qdrant →
+search-only cards or a "search is unavailable" answer, never a 500. Design and tradeoffs:
+[technical-documentation.md](docs/technical-documentation.md#ai-assistant); a chat turn
+step by step: [diagrams.md](docs/diagrams.md#one-chat-turn).
 
 Every service owns its own database — no service reads another's DB directly.
 Cross-service contact happens only via sync REST (order → restaurant for the quote), the
@@ -135,8 +166,15 @@ Full state transitions, compensation matrix and consistency model:
   simulated email/SMS sent by a Celery worker with retries), and analytics-service
   computes the nine Part A metrics (`/v1/analytics/...`). Consumers are idempotent, and a
   message they can't process goes to a dead-letter topic.
+- **AI assistant** (Part B): a customer asks in their own words ("something spicy under
+  1500, no beef"); dish and restaurant cards stream first, every one checked in code
+  against the live menu (exists, price, stock, budget), then a short explanation.
+  "Why is my order late?" is answered from the order's own records by rules in code,
+  worded by the model and checked for invented numbers. Restaurant owners get drafts
+  (descriptions, promotions, dish picks, messages, review summaries) to accept or reject;
+  admins get AI usage, conversion and acceptance analytics.
 - **Observability**: one trace per order across every service in Jaeger; Prometheus
-  metrics, 4 Grafana dashboards and 8 alerts; all logs searchable in Grafana (Loki), each
+  metrics, 6 Grafana dashboards and 12 alerts; all logs searchable in Grafana (Loki), each
   line linked to its trace.
 
 ## Tech stack
@@ -146,7 +184,9 @@ analytics), Redis (cache, deny-list, rate limits, rider GEO pool, Pub/Sub for li
 tracking), Temporal (order saga), Kafka + Schema Registry (domain events, JSON Schema),
 Celery + RabbitMQ (outbox relay, notification sending), OpenTelemetry + Jaeger (traces),
 Prometheus + Grafana (metrics, dashboards, alerts), Loki + Grafana Alloy (logs), Docker
-Compose. Dependency management via `uv` workspaces. Full library-level choices
+Compose. Part B: Qdrant (vector search), fastembed (local bge-base embeddings + BM25),
+LangGraph + LangChain (assistant pipeline; Anthropic or OpenAI-compatible chat models by
+config). Dependency management via `uv` workspaces. Full library-level choices
 (ORM, JWT, Kafka client, etc.) with rationale in
 [docs/technical-documentation.md](docs/technical-documentation.md#library--tooling-choices).
 
@@ -293,7 +333,7 @@ All bound to localhost:
 
 | UI | URL | What's there |
 |---|---|---|
-| Grafana | http://localhost:3001 | 5 dashboards in the *SmartFoodOps* folder: Service overview, Orders & deliveries, Event pipeline, Logs, AI / Retrieval. View without logging in; `admin`/`admin` to edit |
+| Grafana | http://localhost:3001 | 6 dashboards in the *SmartFoodOps* folder: Service overview, Orders & deliveries, Event pipeline, Logs, AI / Retrieval, AI Assistant. View without logging in; `admin`/`admin` to edit |
 | Jaeger | http://localhost:16686 | traces — pick a service (e.g. `api-gateway`) and find an order's trace |
 | Prometheus | http://localhost:9090 | raw metrics, scrape targets (*Status → Targets*), alerts (*Alerts*) |
 | RabbitMQ | http://localhost:15672 | the Celery workers' queues (`sfo`/`sfo`, dev only) |
@@ -345,6 +385,12 @@ uv run --group dev python scripts/smoke_test.py --deep   # + checks inside local
 uv run --group dev python scripts/smoke_test.py --deep --lifecycle  # + whole orders (~2 min)
 uv run --group dev python scripts/smoke_test.py --deep --lifecycle --events  # + events (~3 min)
 uv run --group dev python scripts/smoke_test.py --deep --ai   # + the search index follows edits
+# Week 5 (needs the LLM settings, below; each makes a few LLM calls):
+uv run --group dev python scripts/smoke_test.py --assistant      # streamed chat: event order, every card real
+uv run --group dev python scripts/smoke_test.py --explain        # delayed / cancelled / rejected / refunded orders explained
+uv run --group dev python scripts/smoke_test.py --content        # the five content kinds, accept / reject
+uv run --group dev python scripts/smoke_test.py --ai-analytics   # an order from a card, counted in GET /v1/analytics/ai
+uv run --group dev python scripts/smoke_test.py --ai-drills      # disconnect, review injection, Qdrant down, bad key, traces
 ```
 
 One end-to-end test for the platform, not one per service: it drives the system through
@@ -389,11 +435,41 @@ saves the scores; `--compare FILE` says whether a change is really better or jus
 runs the eval on each (how the model was chosen). Results and how the settings were chosen:
 [technical-documentation.md](docs/technical-documentation.md#search-retrieval-quality).
 
+### Assistant (Part B, Week 5)
+
+Set the LLM in `services/ai-service/.env` (your own key, never committed; see
+`env.example`):
+
+```bash
+LLM_PROVIDER=anthropic          # or openai (any OpenAI-compatible API: OpenAI, Groq, vLLM, Ollama)
+LLM_API_KEY=...
+# LLM_MODEL_SMART= / LLM_MODEL_FAST=   # required for openai; Anthropic defaults in app/llm.py
+# LLM_BASE_URL=                        # OpenAI-compatible endpoints only
+```
+
+`docker compose up -d ai-service ai-worker` picks it up. Without a key the assistant still
+answers with search cards (degraded) and content drafts fail with `llm_auth_error`.
+
+```bash
+curl -N localhost:8080/v1/ai/chat -H "Authorization: Bearer $CUSTOMER_TOKEN" \
+  -H 'content-type: application/json' -d '{"message":"something spicy under 1500, no beef"}'
+curl -N localhost:8080/v1/ai/orders/$ORDER_ID/explain -H "Authorization: Bearer $CUSTOMER_TOKEN"
+```
+
+In the browser: the React demo UI ([demo-ui/react](demo-ui/react/README.md#the-ai-features-week-5))
+has *Ask AI*, *Why is my order late?*, reviews, the restaurant's *AI content* tab and the
+admin's *AI* analytics tab. `cd services/ai-service && uv run python -m app.assistant`
+runs the assistant in a terminal; `uv run python -m evals.run` runs the assistant eval
+(42 golden questions, makes LLM calls). Grafana *SmartFoodOps — AI Assistant* shows
+answer times, LLM errors by type, tokens and spend.
+
 ### Failure drills
 
 How the event pipeline behaves when parts of it fail. Results are in
 [docs/technical-documentation.md](docs/technical-documentation.md#failure-drills-verified-2026-10-15)
-(drills 6–7: [search drills](docs/technical-documentation.md#search-failure-drills-verified-2026-11-02)).
+(drills 6–7: [search drills](docs/technical-documentation.md#search-failure-drills-verified-2026-11-02);
+drills 8–11: [AI drills](docs/technical-documentation.md#ai-failure-drills-verified-2026-11-19), scripted as
+`smoke_test.py --ai-drills`).
 Watch the *Event pipeline* dashboard (drills 6–7: *AI / Retrieval*) while running them.
 
 1. **Kafka down.** `docker compose stop kafka`, place an order (test UI or smoke test),
