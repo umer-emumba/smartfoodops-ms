@@ -2,7 +2,7 @@
 feedback in batches then combined, and review text kept as data."""
 
 from collections import Counter
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 import pytest
@@ -18,6 +18,7 @@ from app.content.kinds import (
     Pick,
     PromotionOut,
 )
+from sfo_common.errors import ValidationAppError
 
 from tests.assistant_fakes import chat, llm
 
@@ -114,7 +115,28 @@ def test_a_promotion_gets_its_dates_from_code() -> None:
     start = datetime.fromisoformat(out["valid_from"])
     end = datetime.fromisoformat(out["valid_until"])
     assert (end - start).days == 6 and start.hour == 19  # midnight in Pakistan = 19:00 UTC
-    assert out["summary"].startswith("15% off")
+    assert (out["starts_in_days"], out["lasts_days"]) == (1, 7)
+    assert out["summary"] == "15% off for 7 days, starting the day after it's accepted"
+
+
+def test_a_promotions_dates_are_fixed_when_it_is_accepted() -> None:
+    """Generated Monday, accepted Wednesday: it runs from Thursday, not from
+    Tuesday (which would have ended before it was created)."""
+    out, _ = _check("promotion", _promo(starts_in_days=1, lasts_days=1))
+    assert out is not None
+    wednesday = datetime(2026, 11, 25, 9, 0, tzinfo=UTC)  # 14:00 in Pakistan
+    body = service.promotion_body(out, now=wednesday)
+    assert body["valid_from"] == "2026-11-25T19:00:00+00:00"  # Thursday 00:00 PKT
+    assert body["valid_until"] == "2026-11-26T18:59:59+00:00"  # Thursday 23:59:59 PKT
+    assert body["discount_value"] == "15.0" and body["code"] == "LUNCH15"
+
+
+def test_an_old_draft_with_fixed_dates_is_refused_once_they_have_passed() -> None:
+    old = {"code": "OLD10", "discount_type": "percentage", "discount_value": 10, "max_uses": None}
+    old |= {"valid_from": "2026-11-20T19:00:00+00:00", "valid_until": "2026-11-21T18:59:59+00:00"}
+    with pytest.raises(ValidationAppError, match="dates have passed"):
+        service.promotion_body(old, now=datetime(2026, 11, 25, tzinfo=UTC))
+    assert service.promotion_body(old, now=datetime(2026, 11, 21, tzinfo=UTC))["code"] == "OLD10"
 
 
 @pytest.mark.parametrize(

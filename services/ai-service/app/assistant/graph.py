@@ -362,24 +362,13 @@ async def retrieve(state: TurnState, runtime: Runtime[Deps]) -> dict[str, Any]:
     candidates: dict[str, dict[str, Any]] = {}
     if u.intent == "order_history":
         past_ids = [i for order in found[2] for i in order.data.get("menu_item_ids", [])]
-        past = await r.items_by_id(past_ids)
-        f = filters_for(state, limit=1)
-        candidates.update(_by_id([h for h in past if _fits(h.data, f)]))
+        # The turn's filters, applied by the index as for any search: "my
+        # usual but no beef" mustn't bring back the beef dish.
+        past = await r.items_by_id(past_ids, filters_for(state, limit=len(past_ids) or 1))
+        candidates.update(_by_id(past))
     for h in dishes:
         candidates.setdefault(h.id, h.data)
     return {"candidates": candidates, "restaurant_candidates": {}, "profile": profile}
-
-
-def _fits(data: Mapping[str, Any], f: Filters) -> bool:
-    """A past-order dish against the turn's filters (search applied them to
-    the rest already)."""
-    if f.max_price is not None and float(data.get("price", 0)) > f.max_price:
-        return False
-    if f.max_spice is not None and int(data.get("spice_level") or 0) > f.max_spice:
-        return False
-    if not set(f.dietary) <= set(data.get("dietary_tags") or []):
-        return False
-    return f.restaurant_id is None or data.get("restaurant_id") == f.restaurant_id
 
 
 def after_retrieve(state: TurnState) -> str:
@@ -527,18 +516,49 @@ async def pick(state: TurnState, runtime: Runtime[Deps]) -> dict[str, Any]:
 # --- check ---
 
 
-def _fallback_cards(state: TurnState) -> tuple[list[DishCard], list[RestaurantCard]]:
+async def _orderable_now(state: TurnState, deps: Deps) -> dict[str, dict[str, Any]]:
+    """The candidates as they stand live (B5-D5 for the fallback too): what
+    the restaurant won't sell now — closed, gone, out of stock, kitchen
+    full — is dropped, and prices are today's, then held to the turn's
+    per-dish cap. A restaurant whose quote failed keeps the index's copy,
+    as in `check_dishes`."""
+    candidates = state.get("candidates", {})
+    by_restaurant: dict[str, list[str]] = {}
+    for item_id, data in candidates.items():
+        by_restaurant.setdefault(str(data.get("restaurant_id")), []).append(item_id)
+    live, loads = await asyncio.gather(deps.quotes(by_restaurant), deps.loads(list(by_restaurant)))
+    cap = None if state.get("meal") else state.get("max_each_pkr")
+    orderable: dict[str, dict[str, Any]] = {}
+    for item_id, data in candidates.items():
+        rid = str(data.get("restaurant_id"))
+        if (load := loads.get(rid)) is not None and load.full:
+            continue
+        if (now := live.get(rid)) is not None:
+            item = now.items.get(item_id)
+            if not now.open or item is None or not item.orderable:
+                continue
+            data = {**data, "price": float(item.price)}
+        if cap is not None and float(data.get("price", 0)) > cap:
+            continue
+        orderable[item_id] = data
+    return orderable
+
+
+async def _fallback_cards(
+    state: TurnState, deps: Deps
+) -> tuple[list[DishCard], list[RestaurantCard]]:
     if state["understanding"].intent == "suggest_restaurants":
         rs = state.get("restaurant_candidates", {})
         return [], [checks.restaurant_card(k, v) for k, v in list(rs.items())[:3]]
+    candidates = await _orderable_now(state, deps)
     if state.get("meal"):
         meal = checks.fallback_meal(
-            state["candidates"],
+            candidates,
             budget_pkr=state.get("budget_pkr"),
             people=state["understanding"].constraints.people or 1,
         )
         return meal, []
-    return [checks.dish_card(k, v) for k, v in list(state["candidates"].items())[:3]], []
+    return [checks.dish_card(k, v) for k, v in list(candidates.items())[:3]], []
 
 
 def _rejected(state: TurnState, problems: list[str]) -> list[dict[str, Any]]:
@@ -556,7 +576,7 @@ async def check(state: TurnState, runtime: Runtime[Deps]) -> dict[str, Any]:
     chosen = state.get("pick")
     retry = state.get("attempts", 0) < 2
     if chosen is None:
-        dishes, restaurants = _fallback_cards(state)
+        dishes, restaurants = await _fallback_cards(state, deps)
         return {"dishes": dishes, "restaurants": restaurants, "status": "degraded"}
     if chosen.no_match and not chosen.items and not chosen.restaurant_ids:
         metrics.ASSISTANT_OUTCOMES.labels("no_match").inc()
@@ -572,7 +592,7 @@ async def check(state: TurnState, runtime: Runtime[Deps]) -> dict[str, Any]:
         if not result.restaurants and retry:
             return {"feedback": result.problems, "made_up": made_up, "rejections": rejections}
         if not result.restaurants:
-            _, restaurants = _fallback_cards(state)
+            _, restaurants = await _fallback_cards(state, deps)
             return {
                 "dishes": [],
                 "restaurants": restaurants,
@@ -615,7 +635,7 @@ async def check(state: TurnState, runtime: Runtime[Deps]) -> dict[str, Any]:
     usable = checks.meal_is_valid(result, state.get("budget_pkr")) if meal else bool(result.dishes)
     if not usable:
         metrics.ASSISTANT_OUTCOMES.labels("fallback").inc()
-        dishes, _ = _fallback_cards(state)
+        dishes, _ = await _fallback_cards(state, deps)
         return {
             "dishes": dishes,
             "restaurants": [],

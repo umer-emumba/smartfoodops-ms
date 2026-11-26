@@ -72,6 +72,16 @@ class Settings(BaseServiceSettings, KafkaConsumerSettings, OutboxRelaySettings):
     content_sweep_after_seconds: int = 120
     content_sweep_interval_seconds: int = 60
     content_max_attempts: int = 3
+    # A draft being generated is held this long (a lease); past it, the
+    # worker is presumed dead and the sweep queues the draft again. Longer
+    # than the slowest generation: a 200-review feedback summary is 9 LLM
+    # calls, each up to llm_timeout_seconds.
+    content_generation_lease_seconds: int = 1800
+    # Accepting a draft writes to the catalog through restaurant-service
+    # (and checks ownership there): real requests, not best-effort hints.
+    restaurant_api_timeout_seconds: float = 10.0
+    # An accept that died mid-apply (process killed) frees its draft after this.
+    content_apply_lease_seconds: int = 60
     # Restaurant suggestions read kitchen load live (app/restaurant_client.py); past
     # this they rank without it rather than wait.
     kitchen_load_timeout_seconds: float = 1.0

@@ -56,6 +56,11 @@ async def test_a_turn_is_stored_with_its_interaction(sessions) -> None:
         turns = (await s.scalars(select(ConversationTurn).order_by(ConversationTurn.seq))).all()
         row = await s.get(Interaction, done["interaction_id"])
     assert [(t.seq, t.role) for t in turns] == [(1, "user"), (2, "assistant")]
+    # The cards carry the interaction's ID (an Add clicked before `done` is
+    # still tagged; review 2026-11-26 #8), and it's the row that's saved.
+    [cards] = [e for e in events if e["type"] == "cards"]
+    assert cards["interaction_id"] == done["interaction_id"] and row is not None
+    assert events.index(cards) < events.index(done)
     assert turns[0].content == "mild curry, call [phone]"  # redacted before storing
     assert turns[1].content == "Try the qorma."
     assert turns[1].meta["item_ids"] == ["m-1"] and turns[1].meta["intent"] == "recommend_dishes"

@@ -137,7 +137,9 @@ class ContentKind(StrEnum):
 
 class DraftStatus(StrEnum):
     PENDING = "pending"  # queued for ai-worker
+    GENERATING = "generating"  # a worker holds it (updated_at = lease start)
     READY = "ready"  # generated and checked; waiting for the owner
+    APPLYING = "applying"  # accepted; being written to the catalog
     FAILED = "failed"  # couldn't be generated (error kept)
     ACCEPTED = "accepted"  # the owner took it (and, where it applies, it was applied)
     REJECTED = "rejected"

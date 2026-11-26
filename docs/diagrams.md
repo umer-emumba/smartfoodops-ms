@@ -837,7 +837,7 @@ sequenceDiagram
             AI->>S: pick again once, told the problems
             Note over AI: still failing → code builds the answer from checked candidates (degraded)
         end
-        AI-->>C: event: cards {dishes, restaurants, notes}
+        AI-->>C: event: cards {dishes, restaurants, notes, interaction_id}
         AI-->>C: event: status writing
         AI->>F: explain, from the checked cards only
         F-->>C: event: token … (streamed)

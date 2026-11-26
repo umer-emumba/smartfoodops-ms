@@ -210,6 +210,25 @@ async def test_busy_kitchens_are_flagged() -> None:
     assert final["dishes"][0].busy is True
 
 
+async def test_the_fallback_never_shows_what_the_check_just_turned_down() -> None:
+    """Review 2026-11-26 #5: picked twice, sold out twice — the fallback
+    cards are checked live too (sold out, full kitchens dropped; live price)."""
+    live = Live(gone={"m-1"}, prices={"m-2": 520}, loads={"r-2": Load(20, 20, True)})
+    smart = chat(_pick("m-1"), _pick("m-1"))
+    final, _ = await _run(deps(smart, chat(_u()), live=live))
+    assert final["status"] == "degraded"
+    shown = {c.item_id: c.price for c in final["dishes"]}
+    assert "m-1" not in shown and "m-4" not in shown  # sold out; kitchen full
+    assert shown == {"m-2": 520, "m-3": 1050, "m-5": 80}
+
+
+async def test_the_fallback_holds_the_live_price_to_the_per_dish_cap() -> None:
+    live = Live(prices={"m-2": 1400})  # went up past the cap since indexing
+    smart = chat(_pick("m-404"), _pick("m-404"))
+    final, _ = await _run(deps(smart, chat(_u(max_price_each=1000)), live=live))
+    assert [c.item_id for c in final["dishes"]] == ["m-1", "m-5"]
+
+
 async def test_restaurant_service_down_uses_the_index_prices() -> None:
     final, _ = await _run(deps(chat(_pick("m-1")), chat(_u()), live=Live(down=True)))
     assert final["status"] == "answered" and final["dishes"][0].price == 900
@@ -278,6 +297,20 @@ async def test_my_usual_puts_past_dishes_first() -> None:
     assert "[D1] Malai Boti" in body  # m-3, the past dish, comes first
     assert body.index("Malai Boti") < body.index("Chicken Qorma")
     assert retriever.searches[1][1].customer_id == "u-1"
+
+
+async def test_my_usual_keeps_the_turns_filters_on_past_dishes() -> None:
+    """Review 2026-11-26 #4: "my usual but no beef" — the past dishes are
+    fetched under the same filters as the search, not just price/spice/diet."""
+    past = g.Hit(kind="order", id="o-1", score=1, text="", data={"menu_item_ids": ["m-3"]})
+    retriever = FakeRetriever(history=[past])
+    understood = _u(
+        "order_history", "usual", exclude=["beef"], cuisines=["pakistani"], min_rating=4
+    )
+    await _run(deps(chat(_pick("m-3")), chat(understood), retriever), "my usual but no beef")
+    [(ids, filters)] = retriever.by_id
+    assert ids == ["m-3"] and filters is not None
+    assert (filters.exclude, filters.cuisines, filters.min_rating) == (("beef",), ("pakistani",), 4)
 
 
 # --- Degraded: never an error ---

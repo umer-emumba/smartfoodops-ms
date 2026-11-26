@@ -5,7 +5,8 @@ the draft row, not Celery, counts attempts, so the limit holds however many
 task messages exist for it. A transient LLM error leaves it pending and the
 task retries with a backoff. `sweep_content` re-queues drafts left pending
 — the API commits, then enqueues, and a crash or broker outage in between
-would otherwise strand them."""
+would otherwise strand them — and drafts whose worker's lease ran out
+(`content_generation_lease_seconds`: it died mid-generation)."""
 
 import logging
 

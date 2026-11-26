@@ -151,6 +151,27 @@ async def test_assistant_filters_narrow_the_results(store: Store, embedder: Fake
     assert await _ids(r, "house", kind="restaurant", cuisines=("pan-asian",)) == {"r-3"}
 
 
+async def test_past_dishes_by_id_follow_the_same_filters(
+    store: Store, embedder: FakeEmbedder
+) -> None:
+    """Review 2026-11-26 #4: "my usual" fetches past dishes by ID; the turn's
+    filters must hold there as in a search."""
+    await _two_kitchens(store)
+    r = Retriever(store._client, embedder)
+    past = ["m-1", "m-2", "m-3", "m-7", "m-404"]
+
+    async def ids(**filters) -> list[str]:
+        f = Filters(**filters) if filters else None
+        return [h.id for h in await r.items_by_id(past, f)]
+
+    assert await ids() == ["m-1", "m-2", "m-3", "m-7"]  # in the order asked
+    assert await ids(exclude=("chilli", "Beef")) == ["m-2", "m-7"]
+    assert await ids(cuisines=("thai",)) == ["m-7"]
+    assert await ids(min_rating=4.0) == ["m-1", "m-2", "m-3"]
+    assert await ids(min_rating=4.9) == []
+    assert await ids(max_spice=0) == ["m-2", "m-3"]
+
+
 def _loads(table: dict[str, Load]):
     async def lookup(ids):
         return {rid: table[rid] for rid in ids if rid in table}

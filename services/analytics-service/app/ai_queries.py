@@ -22,6 +22,7 @@ Definitions:
 Rates are None when their denominator is zero. Python over the window's
 rows — fine at this scale (as app/queries.py)."""
 
+import math
 from collections import Counter, defaultdict
 from datetime import timedelta
 from typing import Any
@@ -41,8 +42,10 @@ def _rate(numerator: float, denominator: float) -> float | None:
 def _p95(values: list[int]) -> int | None:
     if not values:
         return None
+    # Nearest rank: the ceil(0.95·n)-th smallest (int() would round down a
+    # rank, hiding the slowest answer in small windows).
     ordered = sorted(values)
-    return ordered[max(int(len(ordered) * 0.95) - 1, 0)]
+    return ordered[max(math.ceil(len(ordered) * 0.95) - 1, 0)]
 
 
 def _mean(values: list[int]) -> int | None:

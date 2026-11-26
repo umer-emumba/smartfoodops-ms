@@ -153,6 +153,7 @@ class FakeRetriever:
         self.dishes, self.restaurants, self.profile = list(dishes), list(restaurants), profile
         self.history, self.fail = list(history), fail
         self.searches: list[tuple[str, Filters]] = []
+        self.by_id: list[tuple[list[str], Filters | None]] = []
 
     async def retrieve(self, query: str, filters: Filters) -> list[Hit]:
         if self.fail:
@@ -169,7 +170,8 @@ class FakeRetriever:
     async def customer_profile(self, customer_id: str) -> str | None:
         return self.profile
 
-    async def items_by_id(self, ids: Sequence[str]) -> list[Hit]:
+    async def items_by_id(self, ids: Sequence[str], filters: Filters | None = None) -> list[Hit]:
+        self.by_id.append((list(ids), filters))
         return [h for h in self.dishes if h.id in ids]
 
 

@@ -173,6 +173,7 @@ and a local Ollama; the provider is config (`LLM_PROVIDER`).
 | 6 | AI analytics: ai-service outbox → `ai-events`, `OrderPlaced.ai_interaction_id`, `GET /v1/analytics/ai`; `--ai-analytics` 48/48 | `f689ce3` |
 | 7 | Spans per graph step and LLM call, AI metrics, 3 alerts, Grafana *AI Assistant*, `--ai-drills` 57/57; fixed: ai-service tracing never on, ai-worker not scraped | `877ddee` |
 | 8 | React demo UI (chat drawer, card → cart → tagged order, order explanation, reviews, AI content tab, AI analytics tab), browser-checked; a time limit on each chat turn (45 s, B5-D44); docs (PRD §9, README AI flow, technical documentation, diagrams) | (this commit) |
+| review | 10 bugs from a code review, each reproduced in Docker then fixed: content draft accept/reject race, generation lease + attempt cap, catalog write timeout, promotion dates at accept, "my usual" filters, live-checked fallback cards, `/v1/ai/chat/` rate-limit bypass, `interaction_id` on cards, *New conversation* crash, p95 (B5-D45…D49); all smoke suites green | (this commit) |
 
 **Week 5 known limits:** the full assistant eval on a strong model (Claude) hasn't run —
 only a 10-case subset on a local model (intent 1.0, filters 1.0, cards 0.9, 0 violations);

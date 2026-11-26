@@ -1,3 +1,4 @@
+import re
 from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass
 
@@ -150,6 +151,13 @@ async def forward_request(resource: str, rest_of_path: str, request: Request) ->
     if ".." in rest_of_path.split("/"):
         raise NotFoundError("Not found")
 
+    # The assistant's streamed routes have their own handlers (and their own
+    # rate-limit bucket). Path variants that miss them — a trailing or
+    # doubled slash — must not slip through here: they'd reach the same
+    # LLM-spending endpoint on the default bucket, buffered.
+    if resource == "ai" and _AI_STREAMED.match("/".join(p for p in rest_of_path.split("/") if p)):
+        raise NotFoundError("Not found")
+
     await authenticate(request, public=is_public_route(request.method, resource, rest_of_path))
 
     target_url = f"{base_url}/v1/{resource}/{rest_of_path}".rstrip("/")
@@ -181,6 +189,8 @@ async def forward_request(resource: str, rest_of_path: str, request: Request) ->
         headers=_filter_headers(upstream_response.headers, _EXCLUDED_RESPONSE_HEADERS),
     )
 
+
+_AI_STREAMED = re.compile(r"^(chat|orders/[^/]+/explain)$")
 
 _default_rate_limit = Depends(
     RateLimiter(times=settings.rate_limit_default_per_minute, seconds=60, bucket="default")
@@ -262,17 +272,29 @@ async def stream_tracking(rest_of_path: str, request: Request) -> Response:
 # more tightly than ordinary API calls, and spending it doesn't touch the
 # user's default budget for the rest of the app.
 @router.post("/v1/ai/chat", dependencies=[_ai_rate_limit])
+@router.post("/v1/ai/chat/", dependencies=[_ai_rate_limit], include_in_schema=False)
 async def stream_ai_chat(request: Request) -> Response:
     await authenticate(request, public=False)
     return await _stream_upstream(request, pool="ai-service-stream", path="/v1/ai/chat", label="ai")
 
 
 @router.get("/v1/ai/orders/{order_id}/explain", dependencies=[_ai_rate_limit])
+@router.get(
+    "/v1/ai/orders/{order_id}/explain/", dependencies=[_ai_rate_limit], include_in_schema=False
+)
 async def stream_ai_order_explain(order_id: str, request: Request) -> Response:
     await authenticate(request, public=False)
     return await _stream_upstream(
         request, pool="ai-service-stream", path=f"/v1/ai/orders/{order_id}/explain", label="ai"
     )
+
+
+# Requesting a content draft spends LLM calls (in ai-worker): the ai bucket
+# too. Not streamed — it's a plain 202 — so it goes through forward_request.
+@router.post("/v1/ai/content", dependencies=[_ai_rate_limit])
+@router.post("/v1/ai/content/", dependencies=[_ai_rate_limit], include_in_schema=False)
+async def request_ai_content(request: Request) -> Response:
+    return await forward_request("ai", "content", request)
 
 
 # Two routes, one handler: "/v1/{resource}/{rest_of_path:path}" requires at

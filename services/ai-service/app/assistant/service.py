@@ -42,6 +42,7 @@ from app.models import (
     Interaction,
     InteractionKind,
     InteractionStatus,
+    new_id,
 )
 from app.privacy import redact
 from app.prompts import ACTIVE, fence, load
@@ -158,6 +159,9 @@ class Turn:
     conversation_id: str
     state: TurnState = field(repr=False)  # carries the caller's token
     started: float = 0.0
+    # Chosen up front and sent with the cards, so an order started from a
+    # card before the answer finishes is still tagged with it (B5-D33).
+    interaction_id: str = field(default_factory=new_id)
 
 
 async def start_turn(req: ChatRequest, sessions: async_sessionmaker[AsyncSession]) -> Turn:
@@ -237,6 +241,7 @@ async def stream_turn(
         nonlocal saved
         interaction_id = await _save(
             sessions,
+            interaction_id=turn.interaction_id,
             conversation_id=turn.conversation_id,
             req=turn.req,
             message=turn.message,
@@ -269,6 +274,8 @@ async def stream_turn(
                     text.append(data["text"])
                 if data.get("type") == "token" or data.get("dishes") or data.get("restaurants"):
                     shown = True
+                if data.get("type") == "cards":
+                    data = {**data, "interaction_id": turn.interaction_id}
                 yield data
 
             if timed_out[0]:
@@ -346,6 +353,7 @@ async def _release(sessions: async_sessionmaker[AsyncSession], conversation_id: 
 async def _save(
     sessions: async_sessionmaker[AsyncSession],
     *,
+    interaction_id: str,
     conversation_id: str,
     req: ChatRequest,
     message: str,
@@ -380,6 +388,7 @@ async def _save(
         conversation.updated_at = datetime.now(UTC)
         conversation.busy_until = None  # the next message may come in
         interaction = Interaction(
+            id=interaction_id,
             user_id=req.user_id,
             kind=InteractionKind.CHAT,
             conversation_id=conversation_id,

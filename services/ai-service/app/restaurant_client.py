@@ -34,6 +34,15 @@ client = httpx.AsyncClient(
     event_hooks={"request": [propagate_correlation_id]},
 )
 
+# Owner checks and catalog writes (content drafts, app/content/service.py):
+# not best-effort, so not the 1 s budget above — giving up on a write that
+# then commits would leave a draft that can't be accepted.
+api_client = httpx.AsyncClient(
+    base_url=settings.restaurant_service_url,
+    timeout=httpx.Timeout(settings.restaurant_api_timeout_seconds),
+    event_hooks={"request": [propagate_correlation_id]},
+)
+
 
 async def loads(restaurant_ids: Sequence[str]) -> dict[str, Load]:
     if not restaurant_ids:

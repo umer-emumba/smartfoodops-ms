@@ -175,3 +175,63 @@ async def test_ai_search_is_not_streamed_or_ai_limited(gateway, client) -> None:
     resp = await client.get("/v1/ai/search?q=biryani")
     assert resp.status_code == 200
     assert seen == [f"{settings.ai_service_url}/v1/ai/search?q=biryani"]
+
+
+async def _bucket_keys(client, monkeypatch, method: str, path: str) -> tuple[int, list[str]]:
+    from app import rate_limit
+
+    keys: list[str] = []
+
+    async def count(key, _window, deny_key):  # type: ignore[no-untyped-def]
+        keys.append(key)
+        return 1, 60_000, (False if deny_key else None)
+
+    monkeypatch.setattr(rate_limit, "_redis_checks", count)
+    resp = await client.request(method, path, json={}, headers=auth())
+    return resp.status_code, keys
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("POST", "/v1/ai/chat/"), ("GET", "/v1/ai/orders/o-1/explain/")],
+)
+async def test_a_trailing_slash_is_still_the_streamed_ai_limited_route(
+    gateway, client, monkeypatch: pytest.MonkeyPatch, method: str, path: str
+) -> None:
+    """Review 2026-11-26 #3: the slash used to fall to the catch-all —
+    default bucket, buffered — while still reaching the LLM."""
+    seen: list[str] = []
+
+    class Spy(httpx.AsyncClient):
+        async def send(self, request, **kwargs):  # type: ignore[no-untyped-def]
+            seen.append(str(request.url))
+            return httpx.Response(200, headers={"content-type": "text/event-stream"})
+
+    gateway(lambda _: httpx.Response(500))
+    proxy.clients["ai-service-stream"] = Spy()
+    status, keys = await _bucket_keys(client, monkeypatch, method, path)
+    assert status == 200 and keys == ["rate_limit:ai:user:u1"]
+    assert seen == [f"{settings.ai_service_url}{path.rstrip('/')}"]
+
+
+@pytest.mark.parametrize(
+    ("method", "path"),
+    [("POST", "/v1/ai//chat"), ("POST", "/v1/ai/chat//"), ("GET", "/v1/ai/orders/o-1//explain")],
+)
+async def test_other_spellings_of_the_streamed_routes_are_refused(
+    gateway, client, monkeypatch: pytest.MonkeyPatch, method: str, path: str
+) -> None:
+    seen: list[str] = []
+    gateway(lambda r: seen.append(str(r.url)) or httpx.Response(200, json={}))
+    status, _ = await _bucket_keys(client, monkeypatch, method, path)
+    assert status == 404 and seen == []
+
+
+async def test_requesting_ai_content_uses_the_ai_bucket(
+    gateway, client, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    seen: list[str] = []
+    gateway(lambda r: seen.append(str(r.url)) or httpx.Response(202, json={"id": "d-1"}))
+    status, keys = await _bucket_keys(client, monkeypatch, "POST", "/v1/ai/content")
+    assert status == 202 and keys == ["rate_limit:ai:user:u1"]
+    assert seen == [f"{settings.ai_service_url}/v1/ai/content"]

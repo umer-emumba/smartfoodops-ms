@@ -40,6 +40,7 @@ async def _lifespan(_: FastAPI) -> AsyncGenerator[None, None]:
     warm_up.cancel()
     await qdrant.client.close()
     await restaurant_client.client.aclose()
+    await restaurant_client.api_client.aclose()
 
 
 async def _warm_up() -> None:

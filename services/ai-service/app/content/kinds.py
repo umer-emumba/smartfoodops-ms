@@ -230,20 +230,48 @@ def _promotion_check(out: PromotionOut, facts: Facts, params: dict[str, Any]) ->
         problems.append(f"numbers in the pitch not in the offer: {', '.join(sorted(extra))}")
     if problems:
         return None, problems
-    # Dates in code: from midnight Pakistan time, to the end of the last day.
-    today = datetime.now(_PKT).replace(hour=0, minute=0, second=0, microsecond=0)
-    start = today + timedelta(days=out.starts_in_days)
-    end = start + timedelta(days=out.lasts_days) - timedelta(seconds=1)
+    # The draft keeps the offer relative (starts in N days, lasts M); the
+    # dates are fixed when the owner accepts it (`promotion_window`), so a
+    # draft accepted days later doesn't create an already-expired promotion.
+    # valid_from/valid_until here are a preview: the window if accepted now.
+    valid_from, valid_until = promotion_window(out.starts_in_days, out.lasts_days)
     return {
         "code": code,
         "discount_type": out.discount_type,
         "discount_value": value,
-        "valid_from": start.astimezone(UTC).isoformat(),
-        "valid_until": end.astimezone(UTC).isoformat(),
+        "starts_in_days": out.starts_in_days,
+        "lasts_days": out.lasts_days,
+        "valid_from": valid_from,
+        "valid_until": valid_until,
         "max_uses": out.max_uses,
         "pitch": pitch,
-        "summary": f"{shown}, {start:%d %b} – {end:%d %b}",
+        "summary": f"{shown} for {_days(out.lasts_days)}, {_starting(out.starts_in_days)}",
     }, []
+
+
+def promotion_window(
+    starts_in_days: int, lasts_days: int, now: datetime | None = None
+) -> tuple[str, str]:
+    """From midnight Pakistan time `starts_in_days` from `now`, to the end of
+    the last day; ISO UTC, as restaurant-service takes them."""
+    today = (now or datetime.now(UTC)).astimezone(_PKT)
+    start = today.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(
+        days=starts_in_days
+    )
+    end = start + timedelta(days=lasts_days) - timedelta(seconds=1)
+    return start.astimezone(UTC).isoformat(), end.astimezone(UTC).isoformat()
+
+
+def _days(n: int) -> str:
+    return "1 day" if n == 1 else f"{n} days"
+
+
+def _starting(starts_in_days: int) -> str:
+    if starts_in_days == 0:
+        return "starting the day it's accepted"
+    if starts_in_days == 1:
+        return "starting the day after it's accepted"
+    return f"starting {starts_in_days} days after it's accepted"
 
 
 # Dish picks ---------------------------------------------------------------

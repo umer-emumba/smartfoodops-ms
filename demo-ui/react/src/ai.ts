@@ -126,6 +126,7 @@ function set(patch: Partial<ChatState>) {
 function updateLast(patch: Partial<ChatMessage> | ((m: ChatMessage) => Partial<ChatMessage>)) {
   const messages = [...state.messages];
   const last = messages[messages.length - 1];
+  if (!last) return; // the conversation was cleared
   messages[messages.length - 1] = { ...last, ...(typeof patch === "function" ? patch(last) : patch) };
   set({ messages });
 }
@@ -141,7 +142,13 @@ export const useChat = () =>
 
 export async function ask(message: string, context: ChatContext) {
   if (state.busy) return;
-  controller = new AbortController();
+  const mine = new AbortController();
+  controller = mine;
+  // Updates from this request apply only while its conversation is still
+  // the one on screen ("New conversation" mid-answer replaces it).
+  const update: typeof updateLast = (patch) => {
+    if (controller === mine) updateLast(patch);
+  };
   set({
     busy: true,
     messages: [...state.messages, { role: "user", text: message }, { role: "assistant", text: "", stage: "sending" }],
@@ -154,38 +161,41 @@ export async function ask(message: string, context: ChatContext) {
       (e) => {
         switch (e.type) {
           case "status":
-            updateLast({ stage: e.stage });
+            update({ stage: e.stage });
             break;
           case "cards":
-            updateLast({ dishes: e.dishes, restaurants: e.restaurants, notes: e.notes });
+            // The ID comes with the cards, so Add works before the text ends.
+            update({ dishes: e.dishes, restaurants: e.restaurants, notes: e.notes, interactionId: e.interaction_id });
             break;
           case "token":
-            updateLast((m) => ({ text: m.text + e.text }));
+            update((m) => ({ text: m.text + e.text }));
             break;
           case "done":
-            set({ conversationId: e.conversation_id });
-            updateLast({ status: e.status, interactionId: e.interaction_id, done: true });
+            if (controller === mine) set({ conversationId: e.conversation_id });
+            update({ status: e.status, interactionId: e.interaction_id, done: true });
             break;
           case "error":
-            updateLast((m) => ({ text: m.text || e.message, status: "error", done: true }));
+            update((m) => ({ text: m.text || e.message, status: "error", done: true }));
             break;
         }
       },
-      controller.signal,
+      mine.signal,
     );
     // The connection closed without `done` or `error`.
-    if (!state.messages[state.messages.length - 1].done)
-      updateLast((m) => ({ text: m.text || "The answer stopped early.", status: "error", done: true }));
+    if (controller === mine && !state.messages[state.messages.length - 1]?.done)
+      update((m) => ({ text: m.text || "The answer stopped early.", status: "error", done: true }));
   } catch (error) {
     const stopped = (error as Error).name === "AbortError";
-    updateLast((m) => ({
+    update((m) => ({
       text: stopped ? m.text : m.text || (error as Error).message,
       status: stopped ? "interrupted" : "error",
       done: true,
     }));
   } finally {
-    controller = null;
-    set({ busy: false });
+    if (controller === mine) {
+      controller = null;
+      set({ busy: false });
+    }
   }
 }
 
@@ -194,7 +204,8 @@ export const stop = () => controller?.abort();
 
 export function newConversation() {
   stop();
-  set({ conversationId: null, messages: [] });
+  controller = null; // the aborted request's late updates are dropped
+  set({ conversationId: null, messages: [], busy: false });
 }
 
 // The menu page reads these to fill the cart from an answer's cards and to

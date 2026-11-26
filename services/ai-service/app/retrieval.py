@@ -355,19 +355,32 @@ class Retriever:
         metrics.SEARCHES.labels("restaurant_suggestion", "hits" if hits else "empty").inc()
         return hits
 
-    async def items_by_id(self, item_ids: Sequence[str]) -> list[Hit]:
-        """The dishes with these IDs that a customer could order now (the
-        same rules as `catalog_filter`), in the order asked — for "my usual":
-        dishes from past orders, by ID rather than by search."""
-        if not item_ids:
+    async def items_by_id(
+        self, item_ids: Sequence[str], filters: Filters | None = None
+    ) -> list[Hit]:
+        """The dishes with these IDs that a customer could order now, in the
+        order asked — for "my usual": dishes from past orders, by ID rather
+        than by search. With `filters`, exactly what a search under them
+        would allow (the same `catalog_filter`: price, spice, diet, words to
+        avoid, cuisine, rating, area); without, the catalog rules alone."""
+        ids = list(dict.fromkeys(item_ids))
+        if not ids:
             return []
-        points = await self._client.retrieve(
+        query_filter = await self._catalog_filter(filters or Filters())
+        if query_filter is None:  # no restaurant rated high enough
+            return []
+        query_filter.must = [
+            m.HasIdCondition(has_id=[point_id("menu_item", i) for i in ids]),
+            *(query_filter.must or []),
+        ]
+        points, _ = await self._client.scroll(
             name(MENU_ITEMS),
-            ids=[point_id("menu_item", i) for i in item_ids],
+            scroll_filter=query_filter,
+            limit=len(ids),
             with_payload=True,
             with_vectors=False,
         )
-        orderable = {
+        found = {
             str(p.payload["menu_item_id"]): Hit(
                 kind="item",
                 id=str(p.payload["menu_item_id"]),
@@ -377,12 +390,8 @@ class Retriever:
             )
             for p in points
             if p.payload
-            and not p.payload.get("deleted")
-            and p.payload.get("restaurant_status") == "active"
-            and p.payload.get("is_available")
-            and p.payload.get("in_stock")
         }
-        return [orderable[i] for i in dict.fromkeys(item_ids) if i in orderable]
+        return [found[i] for i in ids if i in found]
 
     async def customer_profile(self, customer_id: str) -> str | None:
         """The customer's order-history summary (app/documents.py
