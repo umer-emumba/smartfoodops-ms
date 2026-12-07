@@ -12,6 +12,7 @@ restaurant suggestions and content, and AI analytics. Both are built.
 | What each part is: services, endpoints, the saga, data model, auth | [docs/architecture.md](docs/architecture.md) |
 | Why it's built this way: lifecycles, failure handling, consistency, tradeoffs | [docs/technical-documentation.md](docs/technical-documentation.md) |
 | Requirements and where each is built | [docs/PRD.md](docs/PRD.md) |
+| Failure drills: break one part, see what happens, put it back | [docs/drills.md](docs/drills.md) |
 | Build status and open gaps — **read first** when picking the project back up | [docs/PROGRESS.md](docs/PROGRESS.md) |
 | Week 4 (search) plan and design decisions B4-D1…D21 | [docs/week4-plan.md](docs/week4-plan.md) |
 | Week 5 (AI assistant) plan and design decisions B5-D1…D49 | [docs/week5-plan.md](docs/week5-plan.md) |
@@ -229,18 +230,8 @@ well as the tests and the seed script.
    uv run python scripts/gen_jwt_key.py
    ```
 
-   **Upgrading an existing checkout** (`.env` files and a key from before key rotation):
-   - Run the script again. It keeps your key ("already exists; not overwriting it") and
-     only adds the empty `secrets/jwt_additional_public_keys.pem` that compose now mounts.
-   - Add this line to `services/user-service/.env`; without it the stack runs, but a key
-     rotation publishes nothing:
-
-     ```
-     JWT_ADDITIONAL_PUBLIC_KEYS_FILE=/run/secrets/jwt_additional_public_keys
-     ```
-
-   - Any leftover `JWT_SECRET` / `JWT_ALGORITHM` / `ADMIN_BOOTSTRAP_SECRET` lines are
-     ignored and can be deleted.
+   Upgrading a checkout from before key rotation: see
+   [architecture.md](docs/architecture.md#upgrading-a-checkout-from-before-key-rotation).
 
 2. Bring the whole stack up:
 
@@ -253,9 +244,10 @@ well as the tests and the seed script.
    server), all app services (`api-gateway` on `:8080`), the Celery workers
    (`order-worker`, `payment-worker`, `delivery-worker`, `restaurant-worker` relay the
    outbox to Kafka; `notification-worker` sends notifications), the AI stack (`qdrant`,
-   `ai-db`, `ai-service`, and `ai-worker` for content drafts and the AI outbox relay), and the observability stack (Jaeger, Prometheus, Loki, Alloy,
-   Grafana) — 35 containers, about 4.4 GB of memory. The first build of `ai-service` also
-   downloads its two embedding models (~80 MB) into the image.
+   `ai-db`, `ai-service`, and `ai-worker` for content drafts and the AI outbox relay), and
+   the observability stack (Jaeger, Prometheus, Loki, Alloy, Grafana) — 35 containers,
+   about 4.4 GB of memory. The first build of `ai-service` also downloads its two
+   embedding models (~80 MB) into the image.
    Each service runs its own Alembic migrations on startup. Wait for `docker compose ps`
    to show everything healthy.
 
@@ -285,15 +277,6 @@ well as the tests and the seed script.
    curl http://localhost:8080/v1/restaurants
    ```
 
-   To check token signing: `user-service` should publish one Ed25519 public key (`kty: OKP`,
-   `crv: Ed25519`, no private `d` field). The endpoint isn't routed through the gateway,
-   so ask from inside the network:
-
-   ```bash
-   docker compose exec api-gateway python -c \
-     "import httpx; print(httpx.get('http://user-service:8000/.well-known/jwks.json').json())"
-   ```
-
    Calls as a user need a token. Log in as one of the demo accounts the seed prints at the
    end (all share the password it prints):
 
@@ -316,12 +299,6 @@ well as the tests and the seed script.
           "items": [{"menu_item_id": "...", "quantity": 2}]}'
    ```
 
-`api-gateway` runs as a single container locally — no reverse proxy in front of it, and no
-`--scale` demo. Horizontally scaling it behind a load balancer is a real design decision
-(see [docs/technical-documentation.md: Gateway](docs/technical-documentation.md#gateway-single-entry-point-not-a-spof)),
-just not one a single dev machine can meaningfully demonstrate — that's a Kubernetes
-`Deployment`/`HPA` + `Service` in production, not a local Docker Compose feature.
-
 ### Running tests for a single service
 
 ```bash
@@ -330,11 +307,8 @@ uv sync
 uv run --group dev pytest
 ```
 
-(Each service is an independent `uv` project within the workspace — running `uv sync`
-inside one service directory resyncs the shared workspace `.venv` to that service's own
-dependency closure. This is expected, not a bug — see
-[docs/architecture.md](docs/architecture.md) for why each service is a self-contained
-package.)
+`uv sync` inside a service resyncs the shared workspace `.venv` to that service's
+dependencies; that's expected (each service is its own `uv` project).
 
 ### Lint, types and tests
 
@@ -399,37 +373,31 @@ demos only; not part of Docker.
 
 ### Smoke test (whole running system)
 
+One end-to-end test for the platform, not one per service: it drives the system through
+`api-gateway` like a client, so it catches what per-service tests can't (routing,
+migrations, config, service-to-service calls). Safe to re-run; exits non-zero on any
+failure; `--base-url` points it at another deployment.
+
 ```bash
 docker compose up -d && uv run --group dev python scripts/seed.py
-uv run --group dev python scripts/smoke_test.py          # API only, through the gateway
-uv run --group dev python scripts/smoke_test.py --deep   # + checks inside local Docker
-uv run --group dev python scripts/smoke_test.py --deep --lifecycle  # + whole orders (~2 min)
-uv run --group dev python scripts/smoke_test.py --deep --lifecycle --events  # + events (~3 min)
-uv run --group dev python scripts/smoke_test.py --deep --ai   # + the search index follows edits
-# Week 5 (needs the LLM settings, below; each makes a few LLM calls):
-uv run --group dev python scripts/smoke_test.py --assistant      # streamed chat: event order, every card real
-uv run --group dev python scripts/smoke_test.py --explain        # delayed / cancelled / rejected / refunded orders explained
-uv run --group dev python scripts/smoke_test.py --content        # the five content kinds, accept / reject
-uv run --group dev python scripts/smoke_test.py --ai-analytics   # an order from a card, counted in GET /v1/analytics/ai
-uv run --group dev python scripts/smoke_test.py --ai-drills      # disconnect, review injection, Qdrant down, bad key, traces
+uv run --group dev python scripts/smoke_test.py [flags]
 ```
 
-One end-to-end test for the platform, not one per service: it drives the system through
-`api-gateway` like a client (auth, browsing, caching, ordering, admin views, riders), so it
-catches what per-service tests can't — routing, migrations, config, service-to-service
-calls. `--deep` also checks each service's `/readyz`/`/livez`, the Redis menu cache,
-refresh-token storage, the Mongo location ping, and that one order's request ID shows up
-in the gateway, order-service and restaurant-service logs. `--lifecycle` runs whole orders
-through the saga: the happy path watched on both live feeds, restaurant rejection, card
-decline, cancellation after assignment, rider decline and drop-out (reassignment), two
-orders racing for the last unit of stock, and a partial refund. `--events` runs one
-delivered and one cancelled order and checks what their events caused: each person's
-notifications (the right channels, each once, all sent), the analytics counts, one
-Jaeger trace across at least 8 services, the outbox backlog back to 0 in Prometheus, and
-nothing dead-lettered (local stack only). `--ai` edits a menu item and checks search
-finds it within 10 s, drops it when it's marked unavailable and brings it back; that
-search is public and history private; and that the AI metrics are scraped. `--base-url`
-points it at another deployment. Safe to re-run; exits non-zero on any failure.
+| Flag | Adds |
+|---|---|
+| *(none)* | API only: auth, browsing, caching, ordering, admin views, riders |
+| `--deep` | Checks inside local Docker: `/readyz`/`/livez`, the Redis menu cache, refresh-token storage, the Mongo location ping, one request ID in three services' logs |
+| `--lifecycle` (with `--deep`, ~2 min) | Whole orders through the saga: happy path on both live feeds, restaurant rejection, card decline, cancellation after assignment, rider decline and drop-out, two orders racing for the last unit, a partial refund |
+| `--events` (with `--lifecycle`, ~3 min) | What the events caused: notifications (right channels, once each), analytics counts, one Jaeger trace across 8+ services, outbox back to 0, nothing dead-lettered |
+| `--ai` (with `--deep`) | The search index follows a menu edit within 10 s; search public, history private; AI metrics scraped |
+| `--assistant` ¹ | Streamed chat: event order, every card a real item at its current price, follow-up, 409 while answering |
+| `--explain` ¹ | Delayed, cancelled, rejected and refunded orders explained with the right reason |
+| `--content` ¹ | The five content kinds; accept applies, reject, accept twice → 409 |
+| `--ai-analytics` ¹ | An order from a card, counted in `GET /v1/analytics/ai` |
+| `--ai-drills` ¹ | Disconnect, review injection, Qdrant down, bad key, traces ([drills](docs/drills.md)) |
+
+¹ Week 5: needs the LLM settings ([Assistant](#assistant-part-b-week-5)); each makes a few
+LLM calls.
 
 ### Search (Part B, Week 4)
 
@@ -447,15 +415,10 @@ curl -G localhost:8080/v1/ai/search/history -H "Authorization: Bearer $CUSTOMER_
 `cuisine` (repeatable) and `min_rating` (1–5, the restaurant's average). Search is public
 like the menus; `/search/history` is the logged-in customer's own orders.
 
-Retrieval quality is measured, not eyeballed: `scripts/eval_retrieval.py` runs 138 golden
-queries (`scripts/fixtures/retrieval_golden.json`) — catalog search, the demo customer's
-order history, filtered searches, and dishes we don't have — and reports recall@5 and MRR
-(with a 95% bootstrap range) per query, kind, tag (exact, vague, Roman Urdu, typo,
-negation, filter…) and split, plus p50/p95 latency and any hit that breaks its query's
-filters (`-v` shows every top 5; `--split test` runs only the held-out queries; `--json FILE`
-saves the scores; `--compare FILE` says whether a change is really better or just noise).
-`scripts/check.sh --with-ai` runs it with a minimum bar and zero filter violations. `scripts/compare_models.sh [model…]` rebuilds a throwaway index per embedding model and
-runs the eval on each (how the model was chosen). Results and how the settings were chosen:
+Retrieval quality is measured, not eyeballed: `uv run --group dev python
+scripts/eval_retrieval.py` runs 138 golden queries and reports recall@5 and MRR per kind,
+tag and split (`scripts/check.sh --with-ai` runs it with a minimum bar). Options, results
+and how the settings and model were chosen:
 [technical-documentation.md](docs/technical-documentation.md#search-retrieval-quality).
 
 ### Assistant (Part B, Week 5)
@@ -488,68 +451,9 @@ answer times, LLM errors by type, tokens and spend.
 
 ### Failure drills
 
-How the event pipeline behaves when parts of it fail. Results are in
-[docs/technical-documentation.md](docs/technical-documentation.md#failure-drills-verified-2026-10-15)
-(drills 6–7: [search drills](docs/technical-documentation.md#search-failure-drills-verified-2026-11-02);
-drills 8–11: [AI drills](docs/technical-documentation.md#ai-failure-drills-verified-2026-11-19), scripted as
-`smoke_test.py --ai-drills`).
-Watch the *Event pipeline* dashboard (drills 6–7: *AI / Retrieval*) while running them.
-
-1. **Kafka down.** `docker compose stop kafka`, place an order (test UI or smoke test),
-   and watch *Outbox backlog* grow; `OutboxLagging` fires after about 2 minutes.
-   `docker compose start kafka`: the backlog drains within seconds and the notifications
-   arrive.
-2. **Replay everything.** Stop the consumers, rewind both groups, start them again:
-
-   ```bash
-   docker compose stop notification-service analytics-service
-   for g in notification-service analytics-service; do
-     docker compose exec -T kafka kafka-consumer-groups --bootstrap-server localhost:9092 \
-       --group $g --reset-offsets --to-earliest \
-       --topic order-events --topic delivery-events --topic payment-events --execute
-   done   # "group is still active": wait a few seconds, run it again
-   docker compose start notification-service analytics-service
-   ```
-
-   No new notifications and no change in analytics; the *duplicates* line on
-   *Consumed / s* shows the replay.
-3. **Poison message.**
-
-   ```bash
-   echo 'drill:not an event' | docker compose exec -T kafka kafka-console-producer \
-     --bootstrap-server localhost:9092 --topic order-events \
-     --reader-property parse.key=true --reader-property key.separator=:
-   ```
-
-   Both consumers move it to `order-events.dlq` and carry on; `EventsDeadLettered` fires
-   and the analytics failed-events count goes up.
-4. **Worker killed mid-send.** Stop `notification-worker`, place a few orders, start it,
-   and kill it (`docker kill`) while it works through the queue; then start it again.
-   Every notification ends `sent`, exactly once.
-5. **Email/SMS provider failing.** Run the worker with a higher failure rate through a
-   throwaway compose override (the `.env` stays as it is):
-
-   ```yaml
-   # /tmp/fail.yml
-   services:
-     notification-worker:
-       environment:
-         NOTIFY_FAKE_FAILURE_RATE: "0.5"   # "1.0": every email/SMS ends failed
-   ```
-
-   `docker compose -f docker-compose.yml -f /tmp/fail.yml up -d notification-worker`,
-   place orders, and watch *Notification sends / min*: retries at 0.5; at 1.0, `failed`
-   after 5 attempts and `NotificationsFailing` fires. `docker compose up -d
-   notification-worker` puts it back.
-6. **Qdrant down.** `docker compose stop qdrant`, edit a few menu items: search answers
-   503, the indexer retries (*Indexer outage retries*) and dead-letters nothing.
-   `docker compose start qdrant`: the edits become searchable within the indexer's retry
-   backoff (≤ 30 s), and its consumer lag returns to 0.
-7. **Reindex while serving.** Keep searching (the test UI, or a loop of `curl`s) while
-   `docker compose exec ai-service python -m app.reindex` runs — in place, or into a new
-   index beside the live one with `-e INDEX_REVISION=2` (how an embedding-model change is
-   rolled out; drop the `_r2` collections afterwards in the Qdrant dashboard). No search
-   fails or comes back empty.
+Eleven drills, each breaking one part (Kafka, consumers, workers, the email/SMS provider,
+Qdrant, the LLM key…) and showing what to watch: [docs/drills.md](docs/drills.md). Drills
+8–11 are scripted (`smoke_test.py --ai-drills`).
 
 ## API overview
 

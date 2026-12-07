@@ -487,8 +487,8 @@ otherwise go unnoticed (found by the failure drills below).
 
 ### Failure drills (verified 2026-10-15)
 
-Each drill was run against the full Compose stack; the commands are in the
-[README](../README.md#failure-drills).
+Each drill was run against the full Compose stack; the commands are in
+[drills.md](./drills.md#drills-17-by-hand).
 
 | Drill | Result |
 |---|---|
@@ -954,9 +954,27 @@ recorded because changing a test after seeing results needs a reason.
   on the word "late".
 - *"biryani" near F-7*: Mint Raita ranks 2nd (its description recommends it with biryani).
 
+**Running the eval.** `scripts/eval_retrieval.py` runs the golden queries in
+`scripts/fixtures/retrieval_golden.json` (138: catalog search, the demo customer's order
+history, filtered searches, and dishes we don't have) against the seeded, indexed stack. It
+reports recall@5 and MRR (with a 95% bootstrap range) per query, kind, tag (exact, vague,
+Roman Urdu, typo, negation, filter…) and split, plus p50/p95 latency and any hit that
+breaks its query's filters.
+
+| Option | Does |
+|---|---|
+| `-v` | Shows every query's top 5 |
+| `--split test` | Runs only the held-out queries |
+| `--json FILE` | Saves the scores |
+| `--compare FILE` | Says whether a change is really better than the saved run, or just noise |
+
+`scripts/check.sh --with-ai` runs it with a minimum bar and zero filter violations.
+`scripts/compare_models.sh [model…]` rebuilds a throwaway index per embedding model and
+runs the eval on each (how the model was chosen).
+
 ### Search failure drills (verified 2026-11-02)
 
-Commands in the [README](../README.md#failure-drills) (drills 6–7).
+Commands in [drills.md](./drills.md#drills-17-by-hand) (drills 6–7).
 
 | Drill | Result |
 |---|---|
