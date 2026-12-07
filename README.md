@@ -65,34 +65,23 @@ Events, notifications and analytics:
   Every process: traces → Jaeger, metrics → Prometheus, logs → Loki; all three in Grafana.
 ```
 
-The AI layer (Part B). One chat turn, streamed back as it runs:
+The AI layer (Part B) is `ai-service` (API, LangGraph assistant, search indexer) and
+`ai-worker` (Celery: content drafts, AI outbox relay), with its own Postgres (`ai-db`) and
+Qdrant:
 
-```
-  customer ── POST /v1/ai/chat ──► api-gateway ──► ai-service  (SSE: status → cards → token… → done)
-                                   (AI rate limit,  │
-                                    stream pool)    │  LangGraph, fixed steps:
-                                                    │
-     understand ──► retrieve ──────────► pick ──────► check ─────────► explain
-     (fast LLM:     (Qdrant: dishes or     (smart LLM    (code: IDs exist,  (fast LLM: words from
-      intent,        restaurants + the      picks short   live price, stock  the checked cards only)
-      filters,       customer's order       codes from    and kitchen load
-      rewrite)       history, in parallel)  candidates)   via restaurant-
-         │                                                service, budget,
-         │                                                spice, one kitchen)
-         └─► order_help: the customer's latest order, read with their own token
-             from order- / delivery- / payment-service; rules in code pick the
-             reason, the LLM only words it   (also GET /v1/ai/orders/{id}/explain)
-
-  ai-db (Postgres): conversations, turns, interactions, content drafts, outbox
-     outbox ──► ai-worker relay ──► Kafka `ai-events` ──► analytics-service ──► GET /v1/analytics/ai
-  Restaurant content: POST /v1/ai/content (202) ──► RabbitMQ ──► ai-worker (Celery) ──► draft
-     ──► the owner accepts ──► applied through restaurant-service with the owner's token
-```
+- **Chat** (`POST /v1/ai/chat`, SSE): understand → retrieve → pick → check → explain; the
+  LLM understands, chooses and words, code checks every dish, price and number. Flow:
+  [AI assistant flow](#ai-assistant-flow-part-b) below.
+- **Order explanations**: the customer's order read with their own token; rules in code
+  pick the reason, the LLM only words it.
+- **Restaurant content**: `POST /v1/ai/content` (202) → RabbitMQ → ai-worker → a draft the
+  owner accepts, applied through restaurant-service with the owner's token.
+- **AI analytics**: ai-db outbox → ai-worker relay → Kafka `ai-events` →
+  analytics-service → `GET /v1/analytics/ai`.
 
 LLM provider by config (Anthropic or any OpenAI-compatible API); no LLM or no Qdrant →
 search-only cards or a "search is unavailable" answer, never a 500. Design and tradeoffs:
-[technical-documentation.md](docs/technical-documentation.md#ai-assistant); a chat turn
-step by step: [diagrams.md](docs/diagrams.md#one-chat-turn).
+[technical-documentation.md](docs/technical-documentation.md#ai-assistant).
 
 Every service owns its own database — no service reads another's DB directly.
 Cross-service contact happens only via sync REST (order → restaurant for the quote), the
@@ -205,7 +194,7 @@ Full state transitions, compensation matrix and consistency model:
 Python, FastAPI, PostgreSQL (database-per-service), MongoDB (rider location history,
 analytics), Redis (cache, deny-list, rate limits, rider GEO pool, Pub/Sub for live
 tracking), Temporal (order saga), Kafka + Schema Registry (domain events, JSON Schema),
-Celery + RabbitMQ (outbox relay, notification sending), OpenTelemetry + Jaeger (traces),
+Celery + RabbitMQ (outbox relay, notification sending, AI content generation), OpenTelemetry + Jaeger (traces),
 Prometheus + Grafana (metrics, dashboards, alerts), Loki + Grafana Alloy (logs), Docker
 Compose. Part B: Qdrant (vector search), fastembed (local bge-base embeddings + BM25),
 LangGraph + LangChain (assistant pipeline; Anthropic or OpenAI-compatible chat models by
@@ -263,8 +252,8 @@ well as the tests and the seed script.
    Registry (`kafka-init` creates the topics and exits), Temporal (the Temporal CLI dev
    server), all app services (`api-gateway` on `:8080`), the Celery workers
    (`order-worker`, `payment-worker`, `delivery-worker`, `restaurant-worker` relay the
-   outbox to Kafka; `notification-worker` sends notifications), the search stack (`qdrant`,
-   `ai-db`, `ai-service`), and the observability stack (Jaeger, Prometheus, Loki, Alloy,
+   outbox to Kafka; `notification-worker` sends notifications), the AI stack (`qdrant`,
+   `ai-db`, `ai-service`, and `ai-worker` for content drafts and the AI outbox relay), and the observability stack (Jaeger, Prometheus, Loki, Alloy,
    Grafana) — 35 containers, about 4.4 GB of memory. The first build of `ai-service` also
    downloads its two embedding models (~80 MB) into the image.
    Each service runs its own Alembic migrations on startup. Wait for `docker compose ps`
@@ -303,6 +292,15 @@ well as the tests and the seed script.
    ```bash
    docker compose exec api-gateway python -c \
      "import httpx; print(httpx.get('http://user-service:8000/.well-known/jwks.json').json())"
+   ```
+
+   Calls as a user need a token. Log in as one of the demo accounts the seed prints at the
+   end (all share the password it prints):
+
+   ```bash
+   CUSTOMER_TOKEN=$(curl -s localhost:8080/v1/auth/login -H 'content-type: application/json' \
+     -d '{"email": "customer@demo.smartfoodops.example", "password": "<printed by the seed>"}' \
+     | python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])')
    ```
 
    Placing an order needs a customer token and an `Idempotency-Key` header. Only item IDs
@@ -444,10 +442,12 @@ curl -G localhost:8080/v1/ai/search/history -H "Authorization: Bearer $CUSTOMER_
 ```
 
 `kind` is `item` (default), `restaurant`, `review` or `cuisine`; filters `lat`/`lng`/`radius_km`,
-`max_price`, `dietary` (repeatable, all must apply) and `restaurant_id`. Search is public
+`max_price`, `dietary` (repeatable, all must apply) and `restaurant_id`; since Week 5 also
+`max_spice` (0–3), `exclude` (repeatable: no dish mentioning the word, e.g. `beef`),
+`cuisine` (repeatable) and `min_rating` (1–5, the restaurant's average). Search is public
 like the menus; `/search/history` is the logged-in customer's own orders.
 
-Retrieval quality is measured, not eyeballed: `scripts/eval_retrieval.py` runs 134 golden
+Retrieval quality is measured, not eyeballed: `scripts/eval_retrieval.py` runs 138 golden
 queries (`scripts/fixtures/retrieval_golden.json`) — catalog search, the demo customer's
 order history, filtered searches, and dishes we don't have — and reports recall@5 and MRR
 (with a 95% bootstrap range) per query, kind, tag (exact, vague, Roman Urdu, typo,
