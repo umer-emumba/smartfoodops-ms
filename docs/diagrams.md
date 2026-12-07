@@ -766,9 +766,13 @@ which is what makes step 4 cheap. `scripts/compare_models.sh` uses the same mech
 ## AI assistant (Part B, Week 5)
 
 ai-service runs a fixed LangGraph pipeline per chat turn; the LLM chooses and words,
-code checks. Decisions B5-D1…D43: [week5-plan.md](./week5-plan.md); reasoning and
+code checks. Decisions B5-D1…D49: [week5-plan.md](./week5-plan.md); reasoning and
 measurements: [technical-documentation.md](./technical-documentation.md#ai-assistant).
 Its database: [`ai_db`](#ai_db-ai-service).
+
+In this section: components · the assistant graph · one chat turn · memory across turns ·
+restaurant suggestions · order explanation · restaurant content (sequence + draft states) ·
+AI analytics · AI observability.
 
 ### Components
 
@@ -800,6 +804,42 @@ flowchart LR
     K --> AN
 ```
 
+### The assistant graph (LangGraph)
+
+`app/assistant/graph.py::build()`. Nodes are async functions; the arrows out of
+`understand`, `retrieve` and `check` are conditional edges (`route`, `after_retrieve`,
+`after_check`). The only loop is `check → pick`, at most once. No checkpointer, tools or
+agent loop: the state (`TurnState`) lives for one turn (see *Memory across turns*).
+
+```mermaid
+flowchart TD
+    S([START]) --> U["understand<br/>fast LLM: intent, filters, English query"]
+    U -->|"greeting / out of scope"| RP["reply<br/>fixed text, no LLM"]
+    U -->|"order_help"| OH["order_help<br/>latest order → rules → fast LLM words<br/>→ number guard"]
+    U -->|"recommend_dishes / suggest_restaurants /<br/>order_history"| RT["retrieve<br/>Qdrant (filters inside the query)<br/>+ order profile, in parallel"]
+    RT -->|"Qdrant down"| SD["search_down<br/>'search is unavailable' · degraded"]
+    RT -->|"no candidates"| NO["nothing<br/>'nothing fits (…)', no LLM · refused"]
+    RT -->|"candidates"| PK["pick<br/>smart LLM, short codes D1… / R1…"]
+    PK --> CK["check (code)<br/>real IDs, live price + stock,<br/>kitchen load, budget, one restaurant"]
+    CK -->|"problems on the 1st attempt<br/>(told what was wrong)"| PK
+    CK -->|"passed · no match · or 2nd failure<br/>→ code-built fallback (degraded)"| EX["explain<br/>cards first, then fast LLM<br/>streams 2–3 sentences"]
+    RP --> E([END])
+    OH --> E
+    SD --> E
+    NO --> E
+    EX --> E
+```
+
+| Node | Stream events it sends | LLM call |
+|---|---|---|
+| understand | `status: understanding` | fast (structured) |
+| reply | `token` | — |
+| order_help | `status: checking_order`, `facts`, `status: writing`, `token…` | fast |
+| retrieve / search_down / nothing | `status: searching`; empty `cards` + `token` when nothing is shown | — |
+| pick | `status: choosing` | smart (structured) |
+| check | `status: checking` | — |
+| explain | `cards` (with `interaction_id`), `status: writing`, `token…` | fast (streamed); none when degraded |
+
 ### One chat turn
 
 ```mermaid
@@ -813,6 +853,7 @@ sequenceDiagram
     participant S as smart LLM
     participant Q as Qdrant
     participant RS as restaurant-service
+    participant O as order- / delivery- / payment-service
 
     C->>GW: POST /v1/ai/chat {message, conversation_id?, restaurant_id?, lat, lng}
     GW->>AI: stream proxy (customer JWT, ai bucket)
@@ -841,15 +882,77 @@ sequenceDiagram
         AI-->>C: event: status writing
         AI->>F: explain, from the checked cards only
         F-->>C: event: token … (streamed)
-    else order help
-        AI->>AI: latest order → rules decide the situation (see below)
+    else order help ("where is my order?")
+        AI-->>C: event: status checking_order
+        AI->>O: the customer's latest order (GET /v1/orders?limit=1), then its order,<br/>delivery and payment records — all with the customer's own token
+        AI->>AI: rules decide the situation → fast LLM words it → number guard (see Order explanation)
+        AI-->>C: event: facts, then token …
+        Note over C,AI: the chat always explains the LATEST order. Any other order:<br/>"Why is my order late?" on that order's page (GET /v1/ai/orders/{id}/explain)
     else greeting / out of scope
         AI-->>C: fixed reply (no LLM)
     end
     AI->>DB: save turn + interaction + AiInteractionRecorded (one transaction), free the conversation
     AI-->>C: event: done {conversation_id, interaction_id, status}
-    Note over C,AI: client disconnects → the turn is cancelled (and the LLM call), saved as interrupted<br/>LLM down → search cards only (degraded) · Qdrant down → "search is unavailable" · never a 500
+    Note over C,AI: client disconnects → the turn is cancelled (and the LLM call), saved as interrupted<br/>LLM down → search cards only (degraded) · Qdrant down → "search is unavailable" · never a 500<br/>past 45 s → running step cancelled, what was shown stays, saved degraded (turn_timeout)
 ```
+
+### Memory across turns (a reply in the same chat)
+
+The conversation's memory is in `ai_db`, not in LangGraph: each message builds a fresh
+`TurnState` from the database and drops it when the turn ends. Only `understand` sees
+the history; it turns a follow-up into a complete request, and the rest of the graph runs
+as if it were the first message.
+
+```mermaid
+sequenceDiagram
+    autonumber
+    participant C as Customer
+    participant AI as ai-service
+    participant DB as ai_db
+    participant F as fast LLM
+    participant G as retrieve → pick → check → explain
+
+    Note over C,AI: earlier: "dinner for 2 under Rs 2000, no beef" → Chicken Karahi Rs 1,200 + 2 × Naan
+    C->>AI: POST /v1/ai/chat {message: "something cheaper", conversation_id}
+    AI->>DB: claim busy_until (409 while answering · 404 if not theirs)
+    AI->>DB: load summary + last 6 rows (3 Q&A, seq > summarized_seq)<br/>+ the last answer's meta (query, filters, dishes shown)
+    AI->>F: understand: <conversation> history + summary + meta </conversation> + the message
+    F-->>AI: refers_to_previous: true · subject "dinner" kept · 2 people, no beef kept<br/>· max_price_each below the cheapest shown
+    AI->>G: run with the understanding only (no history)
+    G-->>C: cards, token …
+    AI->>DB: save the user row + assistant row (redacted) + meta, busy_until = null
+    AI-->>C: done
+    opt after the stream closes: more than 12 rows not yet summarized
+        AI->>F: fold all but the newest 6 rows into the summary (≤ 2,000 chars, redacted)
+        AI->>DB: summary, summarized_seq
+    end
+    Note over AI,DB: never stored: the short codes [D1]…, the customer's token, candidate lists
+```
+
+A new intent in a follow-up ("where is my order?" after food) simply routes elsewhere; a
+repeated order question reads live data again. *New conversation* in the UI sends no
+`conversation_id`: no history.
+
+### Restaurant suggestions
+
+`retrieval.py::suggest_restaurants`, for `GET /v1/ai/restaurants/suggest` and the chat's
+`suggest_restaurants` intent (B5-D16). Kitchen load is read live, never indexed.
+
+```mermaid
+flowchart LR
+    Q["query + filters<br/>(price, diet, spice, exclude,<br/>cuisine, rating, area)"] --> D["Qdrant: matching dishes,<br/>grouped by restaurant<br/>(best 3 each, 2× the asked number)"]
+    D --> L["restaurant-service<br/>POST /internal/restaurants/load<br/>(1 s timeout)"]
+    L --> F{"full or not<br/>taking orders?"}
+    F -->|yes| X["left out"]
+    F -->|"no / unknown"| S["score = match × rating × load"]
+    S --> R["ranked restaurant cards<br/>(name, cuisine, rating, busy,<br/>matching dishes)"]
+```
+
+| Factor | Range | How |
+|---|---|---|
+| match | 0–1 | best dish's score ÷ the best restaurant's |
+| rating | 0.6–1.0 | Bayesian average (prior 3.5 ★ weighted as 5 reviews), so 1 review of 5 ★ doesn't beat 200 of 4.5 ★ |
+| load | 0.5–1.0 | 1 − 0.5 × kitchen utilization; lookup failed → 1.0 (treated as idle), card shows `load: null` |
 
 ### Order explanation
 
@@ -886,22 +989,55 @@ sequenceDiagram
     participant L as LLM
     participant RS as restaurant-service
 
-    R->>AI: POST /v1/ai/content {restaurant_id, kind, …}
-    AI->>AI: owner check (restaurant-service)
+    R->>AI: POST /v1/ai/content {restaurant_id, kind, …} (AI tab → "Generate")
+    AI->>RS: owner check (not the owner → 403)
+    AI->>AI: draft pending (ai_db)
     AI-->>R: 202 draft {status: pending}
     AI->>MQ: generate(draft_id)
     MQ->>W: task
+    W->>W: claim pending → generating (row lock, attempts + 1,<br/>already at 3 → failed, too_many_attempts)
     W->>Q: facts: the restaurant's menu, reviews, dish order counts
-    W->>L: write (reviews and notes fenced); feedback: batches of 25, then combine
+    W->>L: write (reviews and notes fenced) · feedback: batches of 25, then combine
     W->>W: per-kind checks in code (one retry with the problems)
-    W->>W: draft ready / failed + AiInteractionRecorded (outbox)
-    loop every 2 s while pending
+    W->>W: ready / failed + AiInteractionRecorded (outbox)<br/>rate limit or outage → pending again, task retried with backoff
+    loop every 2 s while pending / generating
         R->>AI: GET /v1/ai/content?restaurant_id=
     end
     R->>AI: POST /v1/ai/content/{id}/accept
-    AI->>RS: PATCH the menu item / POST the promotion, with the owner's token
-    AI->>AI: accepted + ContentDraftDecided (outbox)
+    AI->>AI: ready → applying (one winner: a 2nd accept or a reject now gets 409)
+    AI->>RS: PATCH the menu item / POST the promotion (dates from today), with the owner's token
+    Note over AI,RS: promo code already exists with the same offer → counted as applied (a retry)<br/>restaurant-service refuses or is down → back to ready, the owner can try again
+    AI->>AI: applying → accepted + ContentDraftDecided (outbox)
 ```
+
+Owners generate content only from the **AI content** tab (dish descriptions for dishes that
+already exist: the facts are read from the index). The Menu and Promotions tabs have no AI
+button.
+
+#### Draft states (`content_drafts.status`)
+
+```mermaid
+stateDiagram-v2
+    [*] --> pending: POST /v1/ai/content (202)
+    pending --> generating: worker claims it (attempts + 1)
+    pending --> failed: claimed with 3 attempts used (too_many_attempts)
+    generating --> ready: generated and passed its checks
+    generating --> pending: rate limit / outage (retried with backoff)
+    generating --> failed: bad output twice, bad key, unknown dish…
+    generating --> generating: lease (30 min) expired → the sweep re-queues it
+    ready --> applying: owner accepts
+    ready --> rejected: owner rejects
+    applying --> accepted: applied through restaurant-service (or nothing to apply)
+    applying --> ready: apply failed (try again)
+    applying --> applying: stuck > 60 s → a new accept takes over
+    accepted --> [*]
+    rejected --> [*]
+    failed --> [*]
+```
+
+The sweep (`sweep_content`, every 60 s on ai-worker) re-queues drafts still `pending`
+after 2 minutes and `generating` drafts whose worker's lease ran out. A dish pick, message
+or feedback summary has nothing to apply: accepting records the decision only.
 
 ### AI analytics
 
@@ -916,6 +1052,27 @@ flowchart LR
     AN --> M[("Mongo: ai_interactions,<br/>ai_content_decisions, order_facts")]
     M --> API["GET /v1/analytics/ai (admin)<br/>usage · answered · conversion ·<br/>acceptance · response time · engagement"]
 ```
+
+### AI observability
+
+The same stack as every other service (B5-D38); spans and metrics carry codes and counts,
+never customer or model text (B5-D37).
+
+```mermaid
+flowchart LR
+    subgraph ai["ai-service / ai-worker"]
+        ST["spans: assistant.&lt;node&gt; per graph step<br/>llm &lt;role&gt; per LLM call (GenAI attributes)<br/>order_explain.word · content.generate"]
+        MT["metrics: ai_assistant_first_output_seconds ·<br/>ai_assistant_answer_seconds · ai_assistant_turns_total ·<br/>ai_assistant_made_up_ids_total · ai_llm_calls_total ·<br/>ai_llm_call_seconds · ai_llm_tokens_total · ai_llm_cost_usd_total ·<br/>ai_order_explanations_total · ai_content_drafts_total"]
+        DB[("ai_db ai_interactions<br/>tokens per step, cost, latency")]
+    end
+    ST -->|OTLP| J["Jaeger<br/>one trace: gateway → ai-service<br/>→ restaurant / order services"]
+    MT -->|scrape| P["Prometheus"]
+    P --> GF["Grafana<br/>'SmartFoodOps — AI Assistant' (17 panels)"]
+    P --> AL["alerts:<br/>AiLlmErrors (> 20 % failing, 5 min)<br/>AiLlmAuth (key rejected, critical)<br/>AiAnswersSlow (first output p95 > 4 s, 10 min)"]
+```
+
+Failure drills (`smoke_test.py --ai-drills`): client disconnect, prompt injection in a
+review, Qdrant down, bad LLM key (through `docker-compose.ai-drill.yml`, never `.env`).
 
 ## Entity-relationship diagrams (one per service database)
 

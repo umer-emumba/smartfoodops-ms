@@ -14,7 +14,7 @@ restaurant suggestions and content, and AI analytics. Both are built.
 | Requirements and where each is built | [docs/PRD.md](docs/PRD.md) |
 | Build status and open gaps — **read first** when picking the project back up | [docs/PROGRESS.md](docs/PROGRESS.md) |
 | Week 4 (search) plan and design decisions B4-D1…D21 | [docs/week4-plan.md](docs/week4-plan.md) |
-| Week 5 (AI assistant) plan and design decisions B5-D1…D43 | [docs/week5-plan.md](docs/week5-plan.md) |
+| Week 5 (AI assistant) plan and design decisions B5-D1…D49 | [docs/week5-plan.md](docs/week5-plan.md) |
 
 ## Architecture at a glance
 
@@ -136,6 +136,29 @@ sequenceDiagram
 Failures and cancellations before pickup run the saga's compensations (void payment,
 release stock, free the rider); diagrams for reassignment, cancellation and refunds are in
 [docs/diagrams.md](docs/diagrams.md).
+
+### AI assistant flow (Part B)
+
+One chat message is one pass through a fixed LangGraph pipeline in `ai-service`: the LLM
+understands, chooses and words; code checks every dish, price and number before it is
+shown. Memory (last messages + a summary) is read from `ai_db` each turn.
+
+```mermaid
+flowchart LR
+    C["Customer<br/>Ask AI"] -->|"POST /v1/ai/chat (SSE)"| GW["api-gateway<br/>20/min AI bucket"]
+    GW --> U["understand<br/>fast LLM + history"]
+    U -->|"food / restaurants"| R["retrieve<br/>Qdrant + filters"]
+    R --> P["pick<br/>smart LLM"]
+    P --> K["check<br/>code: live price,<br/>stock, budget"]
+    K -->|"retry once"| P
+    K --> E["explain<br/>cards, then words"]
+    U -->|"where is my order?"| O["latest order → rules<br/>→ words → number guard"]
+    E --> C
+    O --> C
+```
+
+Graph, memory, order explanation, restaurant content (draft states), suggestions,
+analytics and observability: [docs/diagrams.md](docs/diagrams.md#ai-assistant-part-b-week-5).
 
 ## Core workflows
 

@@ -155,7 +155,7 @@ CPU in dev; the ai-service image is 1.1 GB with bge-base (~814 MB with bge-small
 
 ## Week 5 — AI Assistant + Streaming (Part B)
 
-Plan and design decisions (B5-D1…D43): [week5-plan.md](./week5-plan.md). As built:
+Plan and design decisions (B5-D1…D49): [week5-plan.md](./week5-plan.md). As built:
 [technical-documentation.md#ai-assistant](./technical-documentation.md#ai-assistant),
 [diagrams.md#ai-assistant-part-b-week-5](./diagrams.md#ai-assistant-part-b-week-5),
 requirements in [PRD.md §9](./PRD.md#9-part-b--week-5-ai-assistant-and-streaming).

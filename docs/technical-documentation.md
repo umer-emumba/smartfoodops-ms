@@ -1012,7 +1012,7 @@ is customer-only and filtered by the caller's ID inside `retrieve()`.
 
 Week 5 (Part B): a food assistant that recommends from the real menu, explains orders,
 suggests restaurants, drafts restaurant content and reports its own usage. Decisions
-B5-D1…D43 and the step-by-step build log: [week5-plan.md](./week5-plan.md); diagrams:
+B5-D1…D49 and the step-by-step build log: [week5-plan.md](./week5-plan.md); diagrams:
 [diagrams.md](./diagrams.md#ai-assistant-part-b-week-5). Everything runs in `ai-service`
 (and `ai-worker`, the same image), on top of the Week 4 search layer.
 
@@ -1032,7 +1032,10 @@ Each chat turn is one pass through a LangGraph graph (`app/assistant/graph.py`):
 A free-running tool-calling agent was the alternative (B5-D2). It would decide its own
 steps, so cost and latency per turn would vary and each step couldn't be tested alone; a
 food assistant has a known shape. With a fixed graph, every node has unit tests with a
-fake model, every node is a span in Jaeger, and tokens are logged per step.
+fake model, every node is a span in Jaeger, and tokens are logged per step. The graph's
+nodes and edges, and how memory carries across turns:
+[diagrams.md](./diagrams.md#the-assistant-graph-langgraph),
+[memory across turns](./diagrams.md#memory-across-turns-a-reply-in-the-same-chat).
 
 ### Reducing hallucinations
 
@@ -1073,7 +1076,7 @@ The rule throughout: **the model chooses and words; code decides what is true.**
 | Reviews | unstructured, user-written | search hits (restaurant suggestions); whole reviews for feedback summaries — always fenced |
 | Order history | structured | the customer's profile from their delivered orders (what they order, their price range) |
 | Page and place | structured | `restaurant_id` of the menu on screen, the saved address's coordinates (never the address text) |
-| The conversation | text | the last 6 turns + a summary of older ones, folded by the fast model after the stream closes once 12 turns are unsummarized (`summarize@v1`) |
+| The conversation | text | the last 6 messages (3 questions + 3 answers) + a summary of older ones, folded by the fast model after the stream closes once more than 12 messages are unsummarized (`summarize@v1`); read from `ai_db` each turn and given to `understand` only |
 
 ### Streaming
 
@@ -1101,7 +1104,9 @@ and payment-service, so access is exactly `GET /v1/orders/{id}`'s (B5-D26). Rule
 of 14 situations — kitchen late (food not ready past its time), rider late, finding a
 rider, on the way, delivered late, rejected, payment declined, cancelled, refunded… — and
 write true sentences with the numbers (times in Pakistan time). The fast model words them;
-the number guard checks them. The same explainer answers "where is my order?" in the chat.
+the number guard checks them. The same explainer answers "where is my order?" in the chat,
+always for the customer's **latest** order (the chat request carries no order ID); any
+other order is explained from its own page's button.
 Verified on real orders made through the API (`smoke_test.py --explain`, 54/54): refunded,
 rejected by the restaurant, payment declined, cancelled, kitchen late.
 
@@ -1116,7 +1121,11 @@ rejected by the restaurant, payment declined, cancelled, kitchen late.
   feedback over many reviews with a throttled LLM can exceed the gateway's 15 s request
   timeout. Facts come from the search index (B5-D30). Accepting a description or a
   promotion applies it through restaurant-service **with the owner's own token**, so
-  ai-service never writes the catalog (B5-D31).
+  ai-service never writes the catalog (B5-D31). Owners use the portal's **AI content** tab
+  (not the Menu or Promotions forms); a description needs a dish that already exists. A
+  draft moves `pending → generating → ready → applying → accepted`, or `rejected` /
+  `failed`, with a generation lease, at most 3 attempts and one winner on accept
+  (B5-D45…D47): [draft states](./diagrams.md#draft-states-content_draftsstatus).
 
 ### Models, provider and cost
 
