@@ -1628,7 +1628,7 @@ erDiagram
         string requested_by
         string kind
         json params
-        string status "pending | ready | failed | accepted | rejected"
+        string status "pending | generating | ready | applying | accepted | rejected | failed"
         json output
         string error
         json applied "menu_item_id / promotion_id"
