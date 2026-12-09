@@ -8,6 +8,7 @@ import { api, find, getSession } from "../api";
 import { workflowUrl } from "../config";
 import { run, useFeed, useLoad } from "../hooks";
 import type { Delivery, Order, Payment } from "../types";
+import { ExplainOrder, ReviewOrder } from "./OrderAi";
 import { dateTime, Empty, FeedBadge, KeyValues, money, StatusBadge, time } from "../ui";
 
 const FINISHED = ["delivered", "rejected", "cancelled"];
@@ -141,6 +142,8 @@ export default function OrderDetail() {
       <Grid.Col span={{ base: 12, md: 5 }}>
         <Stack>
           <Actions order={order} role={role} act={act} />
+          {role === "customer" && <ExplainOrder order={order} />}
+          {role === "customer" && order.status === "delivered" && <ReviewOrder order={order} />}
           <Card withBorder>
             <Title order={5} mb="xs">
               Status history

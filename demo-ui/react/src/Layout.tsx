@@ -1,7 +1,8 @@
 import { AppShell, Badge, Button, Container, Group, Text } from "@mantine/core";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { NavLink, useNavigate } from "react-router-dom";
 import { getSession, logout, type Role } from "./api";
+import Assistant from "./Assistant";
 
 const NAV: Record<Role, [string, string][]> = {
   customer: [
@@ -17,6 +18,7 @@ export default function Layout({ children }: { children: ReactNode }) {
   const navigate = useNavigate();
   const user = getSession()!.user;
   const links = [...NAV[user.role], ["Notifications", "/notifications"]];
+  const [assistant, setAssistant] = useState(false);
 
   return (
     <AppShell header={{ height: 56 }} padding="md">
@@ -31,6 +33,11 @@ export default function Layout({ children }: { children: ReactNode }) {
             ))}
           </Group>
           <Group gap="xs">
+            {user.role === "customer" && (
+              <Button size="compact-sm" variant="light" color="grape" onClick={() => setAssistant(true)}>
+                Ask AI
+              </Button>
+            )}
             <Text size="sm">{user.full_name}</Text>
             <Badge variant="outline">{user.role.replace("_", " ")}</Badge>
             <Button
@@ -49,6 +56,7 @@ export default function Layout({ children }: { children: ReactNode }) {
       <AppShell.Main>
         <Container size="lg">{children}</Container>
       </AppShell.Main>
+      {user.role === "customer" && <Assistant opened={assistant} onClose={() => setAssistant(false)} />}
     </AppShell>
   );
 }

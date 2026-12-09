@@ -2,8 +2,9 @@
 
 A microservices-based food ordering and delivery platform. Part A of the SmartFoodOps
 assignment is the core platform and distributed systems (Weeks 1–3). Part B adds a GenAI
-layer on top: Week 4, built, is semantic search over menus, restaurants, reviews and order
-history; Week 5 is the AI assistant.
+layer on top: Week 4 is semantic search over menus, restaurants, reviews and order
+history; Week 5 is the AI assistant — streamed food recommendations, order explanations,
+restaurant suggestions and content, and AI analytics. Both are built.
 
 | To find | Read |
 |---|---|
@@ -11,8 +12,10 @@ history; Week 5 is the AI assistant.
 | What each part is: services, endpoints, the saga, data model, auth | [docs/architecture.md](docs/architecture.md) |
 | Why it's built this way: lifecycles, failure handling, consistency, tradeoffs | [docs/technical-documentation.md](docs/technical-documentation.md) |
 | Requirements and where each is built | [docs/PRD.md](docs/PRD.md) |
+| Failure drills: break one part, see what happens, put it back | [docs/drills.md](docs/drills.md) |
 | Build status and open gaps — **read first** when picking the project back up | [docs/PROGRESS.md](docs/PROGRESS.md) |
 | Week 4 (search) plan and design decisions B4-D1…D21 | [docs/week4-plan.md](docs/week4-plan.md) |
+| Week 5 (AI assistant) plan and design decisions B5-D1…D49 | [docs/week5-plan.md](docs/week5-plan.md) |
 
 ## Architecture at a glance
 
@@ -63,6 +66,24 @@ Events, notifications and analytics:
   Every process: traces → Jaeger, metrics → Prometheus, logs → Loki; all three in Grafana.
 ```
 
+The AI layer (Part B) is `ai-service` (API, LangGraph assistant, search indexer) and
+`ai-worker` (Celery: content drafts, AI outbox relay), with its own Postgres (`ai-db`) and
+Qdrant:
+
+- **Chat** (`POST /v1/ai/chat`, SSE): understand → retrieve → pick → check → explain; the
+  LLM understands, chooses and words, code checks every dish, price and number. Flow:
+  [AI assistant flow](#ai-assistant-flow-part-b) below.
+- **Order explanations**: the customer's order read with their own token; rules in code
+  pick the reason, the LLM only words it.
+- **Restaurant content**: `POST /v1/ai/content` (202) → RabbitMQ → ai-worker → a draft the
+  owner accepts, applied through restaurant-service with the owner's token.
+- **AI analytics**: ai-db outbox → ai-worker relay → Kafka `ai-events` →
+  analytics-service → `GET /v1/analytics/ai`.
+
+LLM provider by config (Anthropic or any OpenAI-compatible API); no LLM or no Qdrant →
+search-only cards or a "search is unavailable" answer, never a 500. Design and tradeoffs:
+[technical-documentation.md](docs/technical-documentation.md#ai-assistant).
+
 Every service owns its own database — no service reads another's DB directly.
 Cross-service contact happens only via sync REST (order → restaurant for the quote), the
 Temporal order saga, Redis Pub/Sub for live tracking (order status fed from Kafka), Kafka domain events, or Celery
@@ -106,6 +127,29 @@ Failures and cancellations before pickup run the saga's compensations (void paym
 release stock, free the rider); diagrams for reassignment, cancellation and refunds are in
 [docs/diagrams.md](docs/diagrams.md).
 
+### AI assistant flow (Part B)
+
+One chat message is one pass through a fixed LangGraph pipeline in `ai-service`: the LLM
+understands, chooses and words; code checks every dish, price and number before it is
+shown. Memory (last messages + a summary) is read from `ai_db` each turn.
+
+```mermaid
+flowchart LR
+    C["Customer<br/>Ask AI"] -->|"POST /v1/ai/chat (SSE)"| GW["api-gateway<br/>20/min AI bucket"]
+    GW --> U["understand<br/>fast LLM + history"]
+    U -->|"food / restaurants"| R["retrieve<br/>Qdrant + filters"]
+    R --> P["pick<br/>smart LLM"]
+    P --> K["check<br/>code: live price,<br/>stock, budget"]
+    K -->|"retry once"| P
+    K --> E["explain<br/>cards, then words"]
+    U -->|"where is my order?"| O["latest order → rules<br/>→ words → number guard"]
+    E --> C
+    O --> C
+```
+
+Graph, memory, order explanation, restaurant content (draft states), suggestions,
+analytics and observability: [docs/diagrams.md](docs/diagrams.md#ai-assistant-part-b-week-5).
+
 ## Core workflows
 
 Full state transitions, compensation matrix and consistency model:
@@ -135,8 +179,15 @@ Full state transitions, compensation matrix and consistency model:
   simulated email/SMS sent by a Celery worker with retries), and analytics-service
   computes the nine Part A metrics (`/v1/analytics/...`). Consumers are idempotent, and a
   message they can't process goes to a dead-letter topic.
+- **AI assistant** (Part B): a customer asks in their own words ("something spicy under
+  1500, no beef"); dish and restaurant cards stream first, every one checked in code
+  against the live menu (exists, price, stock, budget), then a short explanation.
+  "Why is my order late?" is answered from the order's own records by rules in code,
+  worded by the model and checked for invented numbers. Restaurant owners get drafts
+  (descriptions, promotions, dish picks, messages, review summaries) to accept or reject;
+  admins get AI usage, conversion and acceptance analytics.
 - **Observability**: one trace per order across every service in Jaeger; Prometheus
-  metrics, 4 Grafana dashboards and 8 alerts; all logs searchable in Grafana (Loki), each
+  metrics, 6 Grafana dashboards and 12 alerts; all logs searchable in Grafana (Loki), each
   line linked to its trace.
 
 ## Tech stack
@@ -144,9 +195,11 @@ Full state transitions, compensation matrix and consistency model:
 Python, FastAPI, PostgreSQL (database-per-service), MongoDB (rider location history,
 analytics), Redis (cache, deny-list, rate limits, rider GEO pool, Pub/Sub for live
 tracking), Temporal (order saga), Kafka + Schema Registry (domain events, JSON Schema),
-Celery + RabbitMQ (outbox relay, notification sending), OpenTelemetry + Jaeger (traces),
+Celery + RabbitMQ (outbox relay, notification sending, AI content generation), OpenTelemetry + Jaeger (traces),
 Prometheus + Grafana (metrics, dashboards, alerts), Loki + Grafana Alloy (logs), Docker
-Compose. Dependency management via `uv` workspaces. Full library-level choices
+Compose. Part B: Qdrant (vector search), fastembed (local bge-base embeddings + BM25),
+LangGraph + LangChain (assistant pipeline; Anthropic or OpenAI-compatible chat models by
+config). Dependency management via `uv` workspaces. Full library-level choices
 (ORM, JWT, Kafka client, etc.) with rationale in
 [docs/technical-documentation.md](docs/technical-documentation.md#library--tooling-choices).
 
@@ -177,18 +230,8 @@ well as the tests and the seed script.
    uv run python scripts/gen_jwt_key.py
    ```
 
-   **Upgrading an existing checkout** (`.env` files and a key from before key rotation):
-   - Run the script again. It keeps your key ("already exists; not overwriting it") and
-     only adds the empty `secrets/jwt_additional_public_keys.pem` that compose now mounts.
-   - Add this line to `services/user-service/.env`; without it the stack runs, but a key
-     rotation publishes nothing:
-
-     ```
-     JWT_ADDITIONAL_PUBLIC_KEYS_FILE=/run/secrets/jwt_additional_public_keys
-     ```
-
-   - Any leftover `JWT_SECRET` / `JWT_ALGORITHM` / `ADMIN_BOOTSTRAP_SECRET` lines are
-     ignored and can be deleted.
+   Upgrading a checkout from before key rotation: see
+   [architecture.md](docs/architecture.md#upgrading-a-checkout-from-before-key-rotation).
 
 2. Bring the whole stack up:
 
@@ -200,10 +243,11 @@ well as the tests and the seed script.
    Registry (`kafka-init` creates the topics and exits), Temporal (the Temporal CLI dev
    server), all app services (`api-gateway` on `:8080`), the Celery workers
    (`order-worker`, `payment-worker`, `delivery-worker`, `restaurant-worker` relay the
-   outbox to Kafka; `notification-worker` sends notifications), the search stack (`qdrant`,
-   `ai-db`, `ai-service`), and the observability stack (Jaeger, Prometheus, Loki, Alloy,
-   Grafana) — 35 containers, about 4.4 GB of memory. The first build of `ai-service` also
-   downloads its two embedding models (~80 MB) into the image.
+   outbox to Kafka; `notification-worker` sends notifications), the AI stack (`qdrant`,
+   `ai-db`, `ai-service`, and `ai-worker` for content drafts and the AI outbox relay), and
+   the observability stack (Jaeger, Prometheus, Loki, Alloy, Grafana) — 35 containers,
+   about 4.4 GB of memory. The first build of `ai-service` also downloads its two
+   embedding models (~80 MB) into the image.
    Each service runs its own Alembic migrations on startup. Wait for `docker compose ps`
    to show everything healthy.
 
@@ -233,13 +277,13 @@ well as the tests and the seed script.
    curl http://localhost:8080/v1/restaurants
    ```
 
-   To check token signing: `user-service` should publish one Ed25519 public key (`kty: OKP`,
-   `crv: Ed25519`, no private `d` field). The endpoint isn't routed through the gateway,
-   so ask from inside the network:
+   Calls as a user need a token. Log in as one of the demo accounts the seed prints at the
+   end (all share the password it prints):
 
    ```bash
-   docker compose exec api-gateway python -c \
-     "import httpx; print(httpx.get('http://user-service:8000/.well-known/jwks.json').json())"
+   CUSTOMER_TOKEN=$(curl -s localhost:8080/v1/auth/login -H 'content-type: application/json' \
+     -d '{"email": "customer@demo.smartfoodops.example", "password": "<printed by the seed>"}' \
+     | python3 -c 'import json, sys; print(json.load(sys.stdin)["access_token"])')
    ```
 
    Placing an order needs a customer token and an `Idempotency-Key` header. Only item IDs
@@ -255,12 +299,6 @@ well as the tests and the seed script.
           "items": [{"menu_item_id": "...", "quantity": 2}]}'
    ```
 
-`api-gateway` runs as a single container locally — no reverse proxy in front of it, and no
-`--scale` demo. Horizontally scaling it behind a load balancer is a real design decision
-(see [docs/technical-documentation.md: Gateway](docs/technical-documentation.md#gateway-single-entry-point-not-a-spof)),
-just not one a single dev machine can meaningfully demonstrate — that's a Kubernetes
-`Deployment`/`HPA` + `Service` in production, not a local Docker Compose feature.
-
 ### Running tests for a single service
 
 ```bash
@@ -269,11 +307,8 @@ uv sync
 uv run --group dev pytest
 ```
 
-(Each service is an independent `uv` project within the workspace — running `uv sync`
-inside one service directory resyncs the shared workspace `.venv` to that service's own
-dependency closure. This is expected, not a bug — see
-[docs/architecture.md](docs/architecture.md) for why each service is a self-contained
-package.)
+`uv sync` inside a service resyncs the shared workspace `.venv` to that service's
+dependencies; that's expected (each service is its own `uv` project).
 
 ### Lint, types and tests
 
@@ -293,7 +328,7 @@ All bound to localhost:
 
 | UI | URL | What's there |
 |---|---|---|
-| Grafana | http://localhost:3001 | 5 dashboards in the *SmartFoodOps* folder: Service overview, Orders & deliveries, Event pipeline, Logs, AI / Retrieval. View without logging in; `admin`/`admin` to edit |
+| Grafana | http://localhost:3001 | 6 dashboards in the *SmartFoodOps* folder: Service overview, Orders & deliveries, Event pipeline, Logs, AI / Retrieval, AI Assistant. View without logging in; `admin`/`admin` to edit |
 | Jaeger | http://localhost:16686 | traces — pick a service (e.g. `api-gateway`) and find an order's trace |
 | Prometheus | http://localhost:9090 | raw metrics, scrape targets (*Status → Targets*), alerts (*Alerts*) |
 | RabbitMQ | http://localhost:15672 | the Celery workers' queues (`sfo`/`sfo`, dev only) |
@@ -338,31 +373,31 @@ demos only; not part of Docker.
 
 ### Smoke test (whole running system)
 
+One end-to-end test for the platform, not one per service: it drives the system through
+`api-gateway` like a client, so it catches what per-service tests can't (routing,
+migrations, config, service-to-service calls). Safe to re-run; exits non-zero on any
+failure; `--base-url` points it at another deployment.
+
 ```bash
 docker compose up -d && uv run --group dev python scripts/seed.py
-uv run --group dev python scripts/smoke_test.py          # API only, through the gateway
-uv run --group dev python scripts/smoke_test.py --deep   # + checks inside local Docker
-uv run --group dev python scripts/smoke_test.py --deep --lifecycle  # + whole orders (~2 min)
-uv run --group dev python scripts/smoke_test.py --deep --lifecycle --events  # + events (~3 min)
-uv run --group dev python scripts/smoke_test.py --deep --ai   # + the search index follows edits
+uv run --group dev python scripts/smoke_test.py [flags]
 ```
 
-One end-to-end test for the platform, not one per service: it drives the system through
-`api-gateway` like a client (auth, browsing, caching, ordering, admin views, riders), so it
-catches what per-service tests can't — routing, migrations, config, service-to-service
-calls. `--deep` also checks each service's `/readyz`/`/livez`, the Redis menu cache,
-refresh-token storage, the Mongo location ping, and that one order's request ID shows up
-in the gateway, order-service and restaurant-service logs. `--lifecycle` runs whole orders
-through the saga: the happy path watched on both live feeds, restaurant rejection, card
-decline, cancellation after assignment, rider decline and drop-out (reassignment), two
-orders racing for the last unit of stock, and a partial refund. `--events` runs one
-delivered and one cancelled order and checks what their events caused: each person's
-notifications (the right channels, each once, all sent), the analytics counts, one
-Jaeger trace across at least 8 services, the outbox backlog back to 0 in Prometheus, and
-nothing dead-lettered (local stack only). `--ai` edits a menu item and checks search
-finds it within 10 s, drops it when it's marked unavailable and brings it back; that
-search is public and history private; and that the AI metrics are scraped. `--base-url`
-points it at another deployment. Safe to re-run; exits non-zero on any failure.
+| Flag | Adds |
+|---|---|
+| *(none)* | API only: auth, browsing, caching, ordering, admin views, riders |
+| `--deep` | Checks inside local Docker: `/readyz`/`/livez`, the Redis menu cache, refresh-token storage, the Mongo location ping, one request ID in three services' logs |
+| `--lifecycle` (with `--deep`, ~2 min) | Whole orders through the saga: happy path on both live feeds, restaurant rejection, card decline, cancellation after assignment, rider decline and drop-out, two orders racing for the last unit, a partial refund |
+| `--events` (with `--lifecycle`, ~3 min) | What the events caused: notifications (right channels, once each), analytics counts, one Jaeger trace across 8+ services, outbox back to 0, nothing dead-lettered |
+| `--ai` (with `--deep`) | The search index follows a menu edit within 10 s; search public, history private; AI metrics scraped |
+| `--assistant` ¹ | Streamed chat: event order, every card a real item at its current price, follow-up, 409 while answering |
+| `--explain` ¹ | Delayed, cancelled, rejected and refunded orders explained with the right reason |
+| `--content` ¹ | The five content kinds; accept applies, reject, accept twice → 409 |
+| `--ai-analytics` ¹ | An order from a card, counted in `GET /v1/analytics/ai` |
+| `--ai-drills` ¹ | Disconnect, review injection, Qdrant down, bad key, traces ([drills](docs/drills.md)) |
+
+¹ Week 5: needs the LLM settings ([Assistant](#assistant-part-b-week-5)); each makes a few
+LLM calls.
 
 ### Search (Part B, Week 4)
 
@@ -375,82 +410,50 @@ curl -G localhost:8080/v1/ai/search/history -H "Authorization: Bearer $CUSTOMER_
 ```
 
 `kind` is `item` (default), `restaurant`, `review` or `cuisine`; filters `lat`/`lng`/`radius_km`,
-`max_price`, `dietary` (repeatable, all must apply) and `restaurant_id`. Search is public
+`max_price`, `dietary` (repeatable, all must apply) and `restaurant_id`; since Week 5 also
+`max_spice` (0–3), `exclude` (repeatable: no dish mentioning the word, e.g. `beef`),
+`cuisine` (repeatable) and `min_rating` (1–5, the restaurant's average). Search is public
 like the menus; `/search/history` is the logged-in customer's own orders.
 
-Retrieval quality is measured, not eyeballed: `scripts/eval_retrieval.py` runs 134 golden
-queries (`scripts/fixtures/retrieval_golden.json`) — catalog search, the demo customer's
-order history, filtered searches, and dishes we don't have — and reports recall@5 and MRR
-(with a 95% bootstrap range) per query, kind, tag (exact, vague, Roman Urdu, typo,
-negation, filter…) and split, plus p50/p95 latency and any hit that breaks its query's
-filters (`-v` shows every top 5; `--split test` runs only the held-out queries; `--json FILE`
-saves the scores; `--compare FILE` says whether a change is really better or just noise).
-`scripts/check.sh --with-ai` runs it with a minimum bar and zero filter violations. `scripts/compare_models.sh [model…]` rebuilds a throwaway index per embedding model and
-runs the eval on each (how the model was chosen). Results and how the settings were chosen:
+Retrieval quality is measured, not eyeballed: `uv run --group dev python
+scripts/eval_retrieval.py` runs 138 golden queries and reports recall@5 and MRR per kind,
+tag and split (`scripts/check.sh --with-ai` runs it with a minimum bar). Options, results
+and how the settings and model were chosen:
 [technical-documentation.md](docs/technical-documentation.md#search-retrieval-quality).
+
+### Assistant (Part B, Week 5)
+
+Set the LLM in `services/ai-service/.env` (your own key, never committed; see
+`env.example`):
+
+```bash
+LLM_PROVIDER=anthropic          # or openai (any OpenAI-compatible API: OpenAI, Groq, vLLM, Ollama)
+LLM_API_KEY=...
+# LLM_MODEL_SMART= / LLM_MODEL_FAST=   # required for openai; Anthropic defaults in app/llm.py
+# LLM_BASE_URL=                        # OpenAI-compatible endpoints only
+```
+
+`docker compose up -d ai-service ai-worker` picks it up. Without a key the assistant still
+answers with search cards (degraded) and content drafts fail with `llm_auth_error`.
+
+```bash
+curl -N localhost:8080/v1/ai/chat -H "Authorization: Bearer $CUSTOMER_TOKEN" \
+  -H 'content-type: application/json' -d '{"message":"something spicy under 1500, no beef"}'
+curl -N localhost:8080/v1/ai/orders/$ORDER_ID/explain -H "Authorization: Bearer $CUSTOMER_TOKEN"
+```
+
+In the browser: the React demo UI ([demo-ui/react](demo-ui/react/README.md#the-ai-features-week-5))
+has *Ask AI*, *Why is my order late?*, reviews, the restaurant's *AI content* tab and the
+admin's *AI* analytics tab. `cd services/ai-service && uv run python -m app.assistant`
+runs the assistant in a terminal; `uv run python -m evals.run` runs the assistant eval
+(42 golden questions, makes LLM calls). Grafana *SmartFoodOps — AI Assistant* shows
+answer times, LLM errors by type, tokens and spend.
 
 ### Failure drills
 
-How the event pipeline behaves when parts of it fail. Results are in
-[docs/technical-documentation.md](docs/technical-documentation.md#failure-drills-verified-2026-10-15)
-(drills 6–7: [search drills](docs/technical-documentation.md#search-failure-drills-verified-2026-11-02)).
-Watch the *Event pipeline* dashboard (drills 6–7: *AI / Retrieval*) while running them.
-
-1. **Kafka down.** `docker compose stop kafka`, place an order (test UI or smoke test),
-   and watch *Outbox backlog* grow; `OutboxLagging` fires after about 2 minutes.
-   `docker compose start kafka`: the backlog drains within seconds and the notifications
-   arrive.
-2. **Replay everything.** Stop the consumers, rewind both groups, start them again:
-
-   ```bash
-   docker compose stop notification-service analytics-service
-   for g in notification-service analytics-service; do
-     docker compose exec -T kafka kafka-consumer-groups --bootstrap-server localhost:9092 \
-       --group $g --reset-offsets --to-earliest \
-       --topic order-events --topic delivery-events --topic payment-events --execute
-   done   # "group is still active": wait a few seconds, run it again
-   docker compose start notification-service analytics-service
-   ```
-
-   No new notifications and no change in analytics; the *duplicates* line on
-   *Consumed / s* shows the replay.
-3. **Poison message.**
-
-   ```bash
-   echo 'drill:not an event' | docker compose exec -T kafka kafka-console-producer \
-     --bootstrap-server localhost:9092 --topic order-events \
-     --reader-property parse.key=true --reader-property key.separator=:
-   ```
-
-   Both consumers move it to `order-events.dlq` and carry on; `EventsDeadLettered` fires
-   and the analytics failed-events count goes up.
-4. **Worker killed mid-send.** Stop `notification-worker`, place a few orders, start it,
-   and kill it (`docker kill`) while it works through the queue; then start it again.
-   Every notification ends `sent`, exactly once.
-5. **Email/SMS provider failing.** Run the worker with a higher failure rate through a
-   throwaway compose override (the `.env` stays as it is):
-
-   ```yaml
-   # /tmp/fail.yml
-   services:
-     notification-worker:
-       environment:
-         NOTIFY_FAKE_FAILURE_RATE: "0.5"   # "1.0": every email/SMS ends failed
-   ```
-
-   `docker compose -f docker-compose.yml -f /tmp/fail.yml up -d notification-worker`,
-   place orders, and watch *Notification sends / min*: retries at 0.5; at 1.0, `failed`
-   after 5 attempts and `NotificationsFailing` fires. `docker compose up -d
-   notification-worker` puts it back.
-6. **Qdrant down.** `docker compose stop qdrant`, edit a few menu items: search answers
-   503, the indexer retries (*Indexer outage retries*) and dead-letters nothing.
-   `docker compose start qdrant`: the edits become searchable within the indexer's retry
-   backoff (≤ 30 s), and its consumer lag returns to 0.
-7. **Reindex while serving.** Keep searching (the test UI, or a loop of `curl`s) while
-   `docker compose exec ai-service python -m app.reindex` runs — in place, or into a new
-   index beside the live one with `-e INDEX_REVISION=2` (how an embedding-model change is
-   rolled out; drop the `_r2` collections afterwards in the Qdrant dashboard). No search
-   fails or comes back empty.
+Eleven drills, each breaking one part (Kafka, consumers, workers, the email/SMS provider,
+Qdrant, the LLM key…) and showing what to watch: [docs/drills.md](docs/drills.md). Drills
+8–11 are scripted (`smoke_test.py --ai-drills`).
 
 ## API overview
 

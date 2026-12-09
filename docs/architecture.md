@@ -575,6 +575,34 @@ secret shared by all nine services, where any one of them could mint an admin to
   needs authenticated service-to-service transport (mTLS or network policy); the keys
   themselves are public.
 
+### Checking token signing locally
+
+`user-service` should publish one Ed25519 public key (`kty: OKP`, `crv: Ed25519`, no
+private `d` field). The endpoint isn't routed through the gateway, so ask from inside the
+network:
+
+```bash
+docker compose exec api-gateway python -c \
+  "import httpx; print(httpx.get('http://user-service:8000/.well-known/jwks.json').json())"
+```
+
+### Upgrading a checkout from before key rotation
+
+For `.env` files and a key made before key rotation:
+
+- Run `uv run python scripts/gen_jwt_key.py` again. It keeps your key ("already exists;
+  not overwriting it") and only adds the empty `secrets/jwt_additional_public_keys.pem`
+  that compose now mounts.
+- Add this line to `services/user-service/.env`; without it the stack runs, but a key
+  rotation publishes nothing:
+
+  ```
+  JWT_ADDITIONAL_PUBLIC_KEYS_FILE=/run/secrets/jwt_additional_public_keys
+  ```
+
+- Any leftover `JWT_SECRET` / `JWT_ALGORITHM` / `ADMIN_BOOTSTRAP_SECRET` lines are
+  ignored and can be deleted.
+
 ## Defense-in-depth auth
 
 Only `api-gateway` verifying JWTs isn't enough — inside Docker Compose, every service is
